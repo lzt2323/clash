@@ -300,6 +300,16 @@ class RealChain(unittest.TestCase):
         self.h.worker('add', ['Main', self.url + '/one'])
         return self.h.state()['active_id']
 
+    def test_interactive_latency_progress_matches_the_final_worker_result(self):
+        self.add()
+        self.h.worker('ensure')
+        result = subprocess.run(self.h.command, input=json.dumps({'action': 'delays_all', 'progress': True}),
+                                env=self.h.env, text=True, capture_output=True, timeout=20, check=True)
+        samples = [json.loads(line) for line in result.stderr.splitlines()]
+        self.assertEqual([(name, total) for name, _, total in samples], [('AUTO', 2), ('Local One', 2)])
+        self.assertEqual({name: value for name, value, _ in samples}, json.loads(result.stdout)['result'])
+        self.h.worker('delays_all', ['extra'], ok=False)
+
     def test_subscription_formats_survive_live_update_and_failed_edit(self):
         name = '🇭🇰 HK 01'
         node = json.loads(self.provider(name))['proxies'][0]

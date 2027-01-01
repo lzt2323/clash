@@ -82,6 +82,15 @@ fn worker(manager: &Manager) -> Result<i32> {
             None => &[],
             _ => bail!("无效的操作请求。"),
         };
+        // Only the interactive client requests progress. Keep stdout a single worker response.
+        if action == "delays_all" && request["progress"] == true {
+            manager::validate_request(action, args)?;
+            manager.cancel.checkpoint()?;
+            return manager.delays_all(|name, delay, total| {
+                writeln!(std::io::stderr(), "{}", json!([name, delay, total]))?;
+                Ok(())
+            });
+        }
         manager.perform(action, args)
     })();
     let payload = output::envelope(result);

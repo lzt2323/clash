@@ -168,6 +168,8 @@ elif action in ('start', 'ensure', 'restart'):
     result = '核心已启动'
 elif action == 'delays_all':
     result = {name: 42 for name in ['AUTO'] + state['subscriptions'][0]['nodes']}
+    if request.get('progress'):
+        print(json.dumps(['AUTO', 18, len(result)]), file=sys.stderr, flush=True)
 elif action == 'diagnose':
     result = ['本地模拟诊断正常']
 else:
@@ -199,6 +201,8 @@ print(json.dumps({'ok': True, 'result': result}, ensure_ascii=False))
                    TEST_WORKBENCH_SLOW=json.dumps(slow or {}))
         if no_color:
             env['NO_COLOR'] = '1'
+        else:
+            env.pop('NO_COLOR', None)
         code = "import os,sys,json,termios,subprocess; result=subprocess.call([sys.argv[1],'--root',os.environ['TEST_WORKBENCH_ROOT'],'menu']); open(os.environ['TEST_WORKBENCH_TERMIOS'],'w').write(json.dumps(termios.tcgetattr(0)[3])); sys.exit(result)"
         def session():
             os.setsid()
@@ -426,6 +430,83 @@ class WorkbenchPTYTests(unittest.TestCase):
         self.assertIn('REPLACED', terminal.screen.text)
         terminal.quit()
 
+    def test_wide_list_and_resize_preserve_the_selected_node(self):
+        terminal = self.terminal(182, 38)
+        state = json.loads(terminal.state_file.read_text())
+        state['subscriptions'][0]['nodes'] = [f'节点-{n:02d}' for n in range(1, 43)]
+        terminal.state_file.write_text(json.dumps(state))
+        terminal.send('r')
+        terminal.wait_for(lambda: '节点-42' in terminal.screen.text)
+        self.assertEqual(terminal.screen.text.count('节点-'), 42)
+        terminal.send('j' * 30)
+        terminal.set_size(130, 20)
+        terminal.wait_for(lambda: '节点-30' in terminal.screen.text)
+        terminal.send('p')
+        self.assertEqual(terminal.screen.text.count('节点-'), 27)
+        terminal.send('n')
+        terminal.set_size(30, 12)
+        terminal.wait_for(lambda: '节点-30' in terminal.screen.text)
+        self.assertFalse(terminal.calls('select'))
+        terminal.send('\r')
+        terminal.wait_for(lambda: bool(terminal.calls('select')))
+        self.assertEqual(terminal.calls('select')[-1]['args'], ['节点-30'])
+        terminal.quit()
+
+    def test_tiny_terminal_cannot_confirm_hidden_action(self):
+        terminal = self.terminal()
+        terminal.send('x')
+        terminal.set_size(22, 8)
+        terminal.wait_for(lambda: '请扩大' in terminal.screen.text)
+        terminal.send('\t\r')
+        self.assertFalse(terminal.calls('stop'))
+        terminal.set_size(30, 12)
+        terminal.wait_for(lambda: '停止核心' in terminal.screen.text)
+        terminal.send('\r')
+        self.assertFalse(terminal.calls('stop'))
+        terminal.quit()
+
+    def test_progress_precedes_complete_results_and_survives_resize(self):
+        terminal = self.terminal(130, 20, slow={'delays_all': 'slow'})
+        terminal.send('t')
+        terminal.wait_for(lambda: '1/4' in terminal.screen.text)
+        self.assertIn('18 ms', terminal.screen.text)
+        self.assertNotIn('全部节点测速完成', terminal.screen.text)
+        terminal.set_size(40, 12)
+        terminal.wait_for(lambda: '1/4' in terminal.screen.text)
+        terminal.wait_for(lambda: '全部节点测速完成' in terminal.screen.text)
+        self.assertEqual(terminal.screen.text.count('42 ms'), 4)
+        terminal.quit()
+
+    def test_ssh_disconnect_releases_menu_without_a_quit_key(self):
+        # No controlling terminal or SIGHUP. Closing the master alone must end the menu.
+        with tempfile.TemporaryDirectory() as root:
+            master, slave = pty.openpty()
+            try:
+                fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+                process = subprocess.Popen([os.environ['CLASH_RUST_BINARY'], '--root', root, 'menu'],
+                                           stdin=slave, stdout=slave, stderr=slave,
+                                           start_new_session=True, env=dict(os.environ, TERM='xterm'))
+                try:
+                    screen = Screen(24, 80)
+                    decoder = codecs.getincrementaldecoder('utf-8')('replace')
+                    deadline = time.monotonic() + 5
+                    while '未添加' not in screen.text and time.monotonic() < deadline:
+                        if select.select([master], [], [], .2)[0]:
+                            screen.feed(decoder.decode(os.read(master, 65536)))
+                    self.assertIn('未添加', screen.text)
+                    time.sleep(.2)  # Now idle in the event reader, past the initial status job.
+                    os.close(master)
+                    master = None
+                    process.wait(timeout=4)
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+                        process.wait()
+            finally:
+                if master is not None:
+                    os.close(master)
+                os.close(slave)
+
     def test_resize_preserves_keyboard_operation_and_eof_restores_terminal(self):
         terminal = self.terminal()
         terminal.set_size(40, 24)
@@ -461,14 +542,16 @@ class WorkbenchPTYTests(unittest.TestCase):
 
     def test_no_color_uses_no_colored_foreground_codes(self):
         terminal = self.terminal(no_color=True)
+        terminal.send("3a")
+        terminal.send("\x1bq")
         import re
         codes = re.findall(rb'\x1b\[([0-9;]*)m', bytes(terminal.raw))
         for code in codes:
             params = [int(number or 0) for number in code.split(b';')]
             # xterm's terminfo startup/reset emits its default white foreground.
-            self.assertFalse(any(30 <= number <= 36 or 90 <= number <= 97 or number == 38
+            self.assertFalse(any(30 <= number <= 36 or 90 <= number <= 97 or 40 <= number <= 48 or number == 38
                                  for number in params), code)
-        terminal.quit()
+        terminal.wait_exit()
 
     def test_settings_interval_form_and_backup_actions(self):
         terminal = self.terminal()

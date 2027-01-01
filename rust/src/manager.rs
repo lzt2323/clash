@@ -611,7 +611,26 @@ impl Manager {
         }
         Ok(json!("核心已启动。"))
     }
-    fn delays(&self, nodes: &[String]) -> Result<Value> {
+    pub fn delays_all(
+        &self,
+        report: impl FnMut(&str, &Value, usize) -> Result<()>,
+    ) -> Result<Value> {
+        let state = self.load()?;
+        let mut nodes = vec!["AUTO".to_owned()];
+        nodes.extend(
+            self.item(&state, None)?
+                .nodes
+                .iter()
+                .filter(|n| !["AUTO", "PROXY"].contains(&n.as_str()))
+                .cloned(),
+        );
+        self.delays(&nodes, report)
+    }
+    fn delays(
+        &self,
+        nodes: &[String],
+        mut report: impl FnMut(&str, &Value, usize) -> Result<()>,
+    ) -> Result<Value> {
         let state = self.load()?;
         if !self.healthy(&state) {
             bail!("请先启动核心（s 或 clash start），再测试延迟。")
@@ -633,13 +652,12 @@ impl Manager {
                 "GET",
                 None,
             );
-            result.insert(
-                node.clone(),
-                response
-                    .ok()
-                    .and_then(|r| r.get("delay").cloned())
-                    .unwrap_or(json!("超时/失败")),
-            );
+            let delay = response
+                .ok()
+                .and_then(|r| r.get("delay").cloned())
+                .unwrap_or(json!("超时/失败"));
+            report(node, &delay, nodes.len())?;
+            result.insert(node.clone(), delay);
         }
         self.cancel.checkpoint()?;
         Ok(Value::Object(result))
@@ -695,19 +713,11 @@ impl Manager {
             return match action {
                 "status" => self.status(),
                 "diagnose" => self.diagnose(),
-                "delays" => self.delays(&serde_json::from_value::<Vec<String>>(args[0].clone())?),
-                _ => {
-                    let state = self.load()?;
-                    let mut nodes = vec!["AUTO".to_owned()];
-                    nodes.extend(
-                        self.item(&state, None)?
-                            .nodes
-                            .iter()
-                            .filter(|n| !["AUTO", "PROXY"].contains(&n.as_str()))
-                            .cloned(),
-                    );
-                    self.delays(&nodes)
-                }
+                "delays" => self.delays(
+                    &serde_json::from_value::<Vec<String>>(args[0].clone())?,
+                    |_, _, _| Ok(()),
+                ),
+                _ => self.delays_all(|_, _, _| Ok(())),
             };
         }
         private_dir(&self.directory())?;
