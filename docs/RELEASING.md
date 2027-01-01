@@ -25,10 +25,14 @@ SHA256SUMS
 
 检查草稿文件和版本后，由维护者发布并设置为 Latest。确认新发行文件完整后，按授权清理旧 Release。此后验证真实下载及 README 的一键命令，再移除 README 中“尚待发布”的说明。
 
-当前已公开的 [0.5.0 发行版](https://github.com/lzt2323/clash/releases/tag/rust-v0.5.0) 安装入口：
+## 同步项目下载站
+
+将经过校验的 6 个附件放在下载站独立的版本目录 `/clash/rust-vX.Y.Z/`。先检查每个 URL 的 HTTPS 证书、响应和 SHA-256，再用带版本的安装脚本测试升级和回滚。通过后，使用同版脚本原子替换固定入口 `/clash/install.sh`。保留旧目录以便回退，不要混用不同版本的归档和校验文件。
+
+用普通用户测试固定入口，确认只向下载站请求脚本、完整包和校验文件。GitHub Release 公开且下载站通过验证后，再更新首页直接下载链接。
 
 ```bash
-curl -fsSL https://github.com/lzt2323/clash/releases/download/rust-v0.5.0/install.sh | bash
+curl -fsS https://sub.lzt23.com/clash/install.sh | bash
 ```
 
-后续版本须先公开对应 Release 并上传 `install.sh`，再更新 README 安装地址。升级程序的在线 JSON 源是独立配置，未随一键安装器启用；现有用户可以重复运行上述安装器或使用 `clash upgrade --archive FILE --sha256 HASH`。
+在线升级的 JSON 源独立配置。已安装的用户可以再次运行安装器并选择原目录，或者使用 `clash upgrade --archive FILE --sha256 HASH`。
