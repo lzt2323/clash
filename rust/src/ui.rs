@@ -659,6 +659,20 @@ impl Workbench {
             }
             return;
         }
+        if !self.error
+            && matches!(
+                key.code,
+                K::Up
+                    | K::Down
+                    | K::Home
+                    | K::End
+                    | K::PageUp
+                    | K::PageDown
+                    | K::Char('j' | 'k' | 'n' | 'p' | 'g')
+            )
+        {
+            self.message.clear();
+        }
         match key.code {
             K::Char('q' | 'Q') => self.quit(),
             K::Char(c @ '1'..='5') => self.switch(manager, (c as u8 - b'1') as usize),
@@ -708,16 +722,25 @@ impl Workbench {
                             self.submit(manager, "update", vec![item["id"].clone()], "更新订阅");
                         }
                         'e' => self.form("edit", text(&item, "id")),
-                        _ => self.confirm(
-                            "删除订阅",
-                            &format!("删除“{}”？{}", clean(text(&item, "name")),
-                                if item["id"] != self.state["active"] { "将移除此订阅记录。" }
-                                else if self.state["subscriptions"].as_array().is_some_and(|s| s.len() == 1) {
-                                    "最后一个订阅被删除后，核心将停止。请运行 clash off 清理终端代理。"
-                                } else { "将切换到其他订阅。" }),
-                            "remove",
-                            vec![item["id"].clone()],
-                        ),
+                        _ => {
+                            let impact = if item["id"] != self.state["active"] {
+                                "将移除此订阅记录。"
+                            } else if self.state["subscriptions"]
+                                .as_array()
+                                .is_some_and(|s| s.len() == 1)
+                            {
+                                "这是最后一个订阅。\n删除后核心将停止。\n请运行 clash off 清理终端代理。"
+                            } else {
+                                "将切换到其他订阅。"
+                            };
+                            // The title may be truncated. Keep consequences in the body.
+                            self.confirm(
+                                &format!("删除订阅  {}", clean(text(&item, "name"))),
+                                impact,
+                                "remove",
+                                vec![item["id"].clone()],
+                            );
+                        }
                     }
                 }
             }
@@ -800,6 +823,12 @@ pub fn run(manager: &Manager) -> Result<()> {
         }
         Ok(())
     })();
+    if disconnected() {
+        // Ratatui 0.29 Drop tries to restore the cursor and prints any error to
+        // the same dead PTY, which panics. The command exits immediately here.
+        std::mem::forget(terminal);
+        return result;
+    }
     let disabled = crossterm::execute!(std::io::stdout(), event::DisableBracketedPaste);
     ratatui::restore();
     result?;

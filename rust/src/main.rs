@@ -323,7 +323,8 @@ fn main() {
     std::process::exit(match run() {
         Ok(code) => code,
         Err(error) => {
-            eprintln!("错误：{}", output::safe_error(&error));
+            // The SSH client may have disconnected during a redraw.
+            let _ = writeln!(std::io::stderr(), "错误：{}", output::safe_error(&error));
             1
         }
     });

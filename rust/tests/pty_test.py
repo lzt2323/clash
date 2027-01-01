@@ -477,13 +477,45 @@ class WorkbenchPTYTests(unittest.TestCase):
         self.assertEqual(terminal.screen.text.count('42 ms'), 4)
         terminal.quit()
 
+    def test_last_subscription_warning_survives_long_name_in_smallest_dialog(self):
+        terminal = self.terminal(30, 12)
+        state = json.loads(terminal.state_file.read_text())
+        state['subscriptions'] = state['subscriptions'][:1]
+        state['name'] = state['subscriptions'][0]['name'] = '订阅' * 30
+        terminal.state_file.write_text(json.dumps(state))
+        terminal.send('r')
+        terminal.wait_for(lambda: '订阅订...' in terminal.screen.text)
+        terminal.send('3d')
+        self.assertIn('删除订阅', terminal.screen.text)
+        self.assertIn('核心将停止', terminal.screen.text)
+        self.assertIn('clash off', terminal.screen.text)
+        terminal.send('\r')
+        self.assertFalse(terminal.calls('remove'))
+        terminal.quit()
+
+    def test_moving_after_measurement_reveals_long_node_suffix(self):
+        terminal = self.terminal(130, 20)
+        state = json.loads(terminal.state_file.read_text())
+        state['subscriptions'][0]['nodes'] = ['香港' * 14 + f'线路-{i}' for i in range(40)]
+        terminal.state_file.write_text(json.dumps(state))
+        terminal.send('r')
+        terminal.wait_for(lambda: '香港香港' in terminal.screen.text)
+        terminal.send('t')
+        terminal.wait_for(lambda: '全部节点测速完成' in terminal.screen.text)
+        terminal.send('j')
+        self.assertIn('线路-0', terminal.screen.text)
+        self.assertNotIn('全部节点测速完成', terminal.screen.text)
+        terminal.quit()
+
     def test_ssh_disconnect_releases_menu_without_a_quit_key(self):
         # No controlling terminal or SIGHUP. Closing the master alone must end the menu.
         with tempfile.TemporaryDirectory() as root:
+            app = Path(root) / 'app'
+            app.mkdir()
             master, slave = pty.openpty()
             try:
                 fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
-                process = subprocess.Popen([os.environ['CLASH_RUST_BINARY'], '--root', root, 'menu'],
+                process = subprocess.Popen([os.environ['CLASH_RUST_BINARY'], '--root', str(app), 'menu'],
                                            stdin=slave, stdout=slave, stderr=slave,
                                            start_new_session=True, env=dict(os.environ, TERM='xterm'))
                 try:
@@ -497,7 +529,9 @@ class WorkbenchPTYTests(unittest.TestCase):
                     time.sleep(.2)  # Now idle in the event reader, past the initial status job.
                     os.close(master)
                     master = None
-                    process.wait(timeout=4)
+                    self.assertEqual(process.wait(timeout=4), 0)
+                    with (Path(root) / '.app.operation.lock').open('r+') as lock:
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 finally:
                     if process.poll() is None:
                         process.kill()

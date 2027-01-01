@@ -308,7 +308,11 @@ class RealChain(unittest.TestCase):
         samples = [json.loads(line) for line in result.stderr.splitlines()]
         self.assertEqual([(name, total) for name, _, total in samples], [('AUTO', 2), ('Local One', 2)])
         self.assertEqual({name: value for name, value, _ in samples}, json.loads(result.stdout)['result'])
-        self.h.worker('delays_all', ['extra'], ok=False)
+        rejected = subprocess.run(self.h.command, env=self.h.env, text=True, capture_output=True, timeout=5,
+                                  input=json.dumps({'action': 'delays_all', 'progress': True, 'args': ['extra']}))
+        self.assertEqual(rejected.returncode, 1)
+        self.assertFalse(json.loads(rejected.stdout)['ok'])
+        self.assertEqual(rejected.stderr, '')
 
     def test_subscription_formats_survive_live_update_and_failed_edit(self):
         name = '🇭🇰 HK 01'

@@ -164,7 +164,7 @@ CLASH_RUST_BINARY="$PWD/target/release/clash" python3 -B tests/integration.py
 CLASH_RUST_BINARY="$PWD/target/release/clash" python3 -B tests/pty_test.py
 ```
 
-Linux 上设置 `MIHOMO_BINARY=/path/mihomo`，integration.py 会使用真实核心、本地订阅和本地代理测试流量、切换、恢复、取消及端口冲突。21 项 PTY 测试运行真实 Rust 界面和模拟工作进程，覆盖键盘、多列与缩放、断线退出、测速进度、隐藏粘贴、部分更新、取消、终端恢复及设置页。自动测试无需真实订阅。
+Linux 上设置 `MIHOMO_BINARY=/path/mihomo`，integration.py 会使用真实核心、本地订阅和本地代理测试流量、切换、恢复、取消及端口冲突。23 项 PTY 测试运行真实 Rust 界面和模拟工作进程，覆盖键盘、多列与缩放、断线退出、测速进度、隐藏粘贴、部分更新、取消、终端恢复及设置页。自动测试无需真实订阅。
 
 对比两个同平台优化构建时，用同一个 Mihomo 和回环 HTTP 服务交替运行。每次新建目录，计时包括启动管理程序、下载、核心校验和写入配置。1 和 300 节点按指定次数运行，空列表各运行 3 次。该指标不衡量代理转发速度。
 
