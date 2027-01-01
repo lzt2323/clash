@@ -134,8 +134,8 @@ class Harness:
         with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=3) as response:
             return json.load(response)
 
-    def traffic(self):
-        request = urllib.request.Request('http://fixture.invalid/proof')
+    def traffic(self, url='http://fixture.invalid/proof'):
+        request = urllib.request.Request(url)
         request.set_proxy(self.env['CLASH_HTTP_PROXY'].split('://')[1], 'http')
         with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=3) as response:
             return response.read()
@@ -398,6 +398,17 @@ class RealChain(unittest.TestCase):
         self.add()
         self.h.worker('ensure')
         self.assertEqual(self.h.traffic(), b'UPSTREAM_OK')
+
+    def test_cold_start_accepts_first_request_without_retry(self):
+        self.add()
+        for mode in ('rule', 'direct', 'global'):
+            with self.subTest(mode=mode):
+                self.h.worker('set_mode', [mode])
+                self.h.worker('ensure')
+                result = self.h.traffic(self.url + '/proof') if mode == 'direct' else self.h.traffic()
+                self.assertEqual(result, b'UPSTREAM_OK')
+                self.assertEqual(self.h.api('/configs')['mode'], mode)
+                self.h.worker('stop')
 
     def test_delete_active_subscription_switches_to_remaining_subscription(self):
         first = self.add()
