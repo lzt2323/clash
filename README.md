@@ -24,36 +24,34 @@
 
 ## 下载与安装
 
-当前 Rust 版本为 **0.6.0**，通过 [GitHub Releases](https://github.com/lzt2323/clash/releases/tag/rust-v0.6.0) 分发。运行时无需 Python、Rust、Cargo 或 Node.js。
-
-| 系统 | 选择的安装包 | 运行条件 |
-| --- | --- | --- |
-| Linux x86_64 / amd64 | [下载精简包](https://github.com/lzt2323/clash/releases/download/rust-v0.6.0/clash-linux-rust-x86_64-unknown-linux-gnu.tar.gz) · [SHA-256](https://github.com/lzt2323/clash/releases/download/rust-v0.6.0/clash-linux-rust-x86_64-unknown-linux-gnu.tar.gz.sha256) | glibc 与 libgcc 系统库；已在 Ubuntu 22.04 验证 |
-
-> [!TIP]
-> 一键安装会自动下载并校验对应架构的程序，默认安装到 `~/.local/share/clash-linux-rust`，无需 sudo。安装器自动将 `env.sh` 加载配置写入 `~/.bashrc`（Zsh 为 `~/.zshrc`）。当前窗口按提示执行一次 `source`；以后新开终端直接输入 `clash` 即可。
+当前版本 **0.7.0** 支持 Linux x86_64 / amd64，需要 glibc 和 libgcc。一键安装通过项目下载站获取管理程序和 Mihomo 核心，首次安装无需访问 GitHub，也无需 sudo、Python、Rust 或 Node.js。
 
 ### 一键安装
 
-使用 GitHub Releases 下载，默认安装到 `~/.local/share/clash-linux-rust`：
-
 ```bash
-curl -fsSL https://github.com/lzt2323/clash/releases/download/rust-v0.6.0/install.sh -o /tmp/clash-install.sh && bash /tmp/clash-install.sh
+curl -fsS https://sub.lzt23.com/clash/install.sh | bash
 ```
 
-指定安装目录（将 `"$HOME/apps/clash-linux"` 改为你希望的路径）：
+按回车接受默认目录 `~/.local/share/clash-linux-rust`，或输入其他路径。安装完成后，在当前终端执行安装器显示的 `source` 命令，再输入 `clash`。新开的 Bash / Zsh 终端会自动加载。
+
+指定安装目录
 
 ```bash
-curl -fsSL https://github.com/lzt2323/clash/releases/download/rust-v0.6.0/install.sh -o /tmp/clash-install.sh && bash /tmp/clash-install.sh --prefix "$HOME/apps/clash-linux"
+curl -fsS https://sub.lzt23.com/clash/install.sh | bash -s -- --prefix "$HOME/apps/clash-linux"
 ```
 
-安装器会在终端显示默认安装目录，回车接受或输入新路径；可用 `--prefix` 指定目录，或用 `--yes` 接受默认值。
+升级时选择原安装目录，已有订阅、配置和核心会保留。使用 `--yes` 可接受默认目录。自定义镜像与本地安装见[安装说明](rust/README.md#一键安装)。
 
-再次运行时使用相同安装目录，会保留订阅和核心，调用 Rust 升级流程。GitHub 下载不畅时，可使用已有代理或离线安装，见[安装说明](rust/README.md#一键安装)。
+### 直接下载
+
+| Linux x86_64 | 项目下载站 | 校验 |
+| --- | --- | --- |
+| 完整包，含 Mihomo v1.19.29 | [下载完整包](https://sub.lzt23.com/clash/rust-v0.7.0/clash-linux-rust-x86_64-unknown-linux-gnu-offline.tar.gz) | [SHA-256](https://sub.lzt23.com/clash/rust-v0.7.0/clash-linux-rust-x86_64-unknown-linux-gnu-offline.tar.gz.sha256) |
+| 精简包，需另备或下载核心 | [下载精简包](https://sub.lzt23.com/clash/rust-v0.7.0/clash-linux-rust-x86_64-unknown-linux-gnu.tar.gz) | [SHA-256](https://sub.lzt23.com/clash/rust-v0.7.0/clash-linux-rust-x86_64-unknown-linux-gnu.tar.gz.sha256) |
+
+[全部校验值](https://sub.lzt23.com/clash/rust-v0.7.0/SHA256SUMS) · [GitHub Releases 备用下载](https://github.com/lzt2323/clash/releases/tag/rust-v0.7.0)
 
 ### 离线安装（完整包）
-
-[下载完整离线包](https://github.com/lzt2323/clash/releases/download/rust-v0.6.0/clash-linux-rust-x86_64-unknown-linux-gnu-offline.tar.gz) · [SHA-256](https://github.com/lzt2323/clash/releases/download/rust-v0.6.0/clash-linux-rust-x86_64-unknown-linux-gnu-offline.tar.gz.sha256)
 
 完整包名称带 `-offline`，包含管理程序、Mihomo 核心和许可证。将压缩包与 `.sha256` 文件复制到目标机器后，校验、解压并安装，全程无需联网：
 
@@ -79,7 +77,7 @@ source "$HOME/.local/share/clash-linux-rust/env.sh"
 ![三步完成首次使用：添加订阅、保存名称和地址、开启终端代理](docs/assets/first-use.svg)
 
 1. 输入 `clash` 打开工作台，按 **3** 进入订阅页，再按 **a** 添加。
-2. 填写订阅名称，按 **Enter**；粘贴 Clash / Mihomo YAML 订阅链接，再按 **Enter**。地址输入会隐藏，首个订阅自动使用。
+2. 填写订阅名称，按 **Enter**；粘贴 Clash / Mihomo 订阅链接或一键导入地址，再按 **Enter**。地址输入会隐藏，首个订阅自动使用。
 3. 按 **1** 进入节点页，使用 **↑ / ↓** 选择节点，按 **Enter** 应用；也可以保留“自动选择”。
 4. 按 **q** 返回终端，执行 `clash on`，再执行 `clash status`。
 
@@ -133,4 +131,4 @@ Rust 安装可使用 `clash upgrade --archive FILE --sha256 HASH` 离线升级�
 
 更多操作运行 `clash help`，或阅读[完整使用说明](rust/README.md)。参与开发请看[开发与验证](rust/README.md#开发与验证)。
 
-许可证：[GPL-3.0-only](LICENSE)。代理核心使用 [Mihomo](https://github.com/MetaCubeX/mihomo)，独立下载。
+许可证：[GPL-3.0-only](LICENSE)。代理核心使用 [Mihomo](https://github.com/MetaCubeX/mihomo)，完整包随附核心与原始许可证。
