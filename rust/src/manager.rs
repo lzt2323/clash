@@ -85,7 +85,7 @@ fn local_url(value: &str, scheme: &str) -> Result<Url> {
     let url = Url::parse(value).context("代理或控制端口格式无效。")?;
     if url.scheme() != scheme
         || url.host_str() != Some("127.0.0.1")
-        || url.port().is_none()
+        || matches!(url.port(), None | Some(0))
         || !url.username().is_empty()
         || url.password().is_some()
         || !matches!(url.path(), "" | "/")
@@ -227,8 +227,15 @@ impl Manager {
         self.core.running() && self.api(state, "/version", "GET", None).is_ok()
     }
     fn start_core(&self, state: &State) -> Result<()> {
-        // The controller can answer /version while the tunnel is still loading.
-        self.core.start(|| self.healthy(state))?;
+        // The controller can answer /version before initial ApplyConfig even
+        // starts. Bound listener ports show that the first load is underway.
+        self.core.start(|| {
+            self.api(state, "/configs", "GET", None)
+                .is_ok_and(|config| {
+                    config["port"] == self.http_url.port().unwrap()
+                        && config["socks-port"] == self.socks_url.port().unwrap()
+                })
+        })?;
         if let Err(error) = self
             .wait_for_forwarding(state)
             .and_then(|_| self.restore_selection(state))
@@ -979,7 +986,21 @@ mod tests {
         let mock = thread::spawn(move || {
             for code in [502, 401, 401, 204] {
                 let server = if code == 204 { &controller } else { &listener };
-                let (mut socket, _) = server.accept().unwrap();
+                server.set_nonblocking(true).unwrap();
+                let deadline = Instant::now() + Duration::from_secs(3);
+                let mut socket = loop {
+                    match server.accept() {
+                        Ok((socket, _)) => break socket,
+                        Err(e)
+                            if e.kind() == std::io::ErrorKind::WouldBlock
+                                && Instant::now() < deadline =>
+                        {
+                            thread::sleep(Duration::from_millis(2))
+                        }
+                        Err(e) => panic!("missing request for HTTP {code}: {e}"),
+                    }
+                };
+                socket.set_nonblocking(false).unwrap();
                 socket
                     .set_read_timeout(Some(Duration::from_secs(2)))
                     .unwrap();
@@ -1014,7 +1035,6 @@ mod tests {
         });
         for mode in ["rule", "direct", "global"] {
             state.mode = mode.into();
-
             manager.wait_for_forwarding(&state).unwrap();
         }
         mock.join().unwrap();
@@ -1038,6 +1058,7 @@ mod tests {
     fn rejects_remote_controller_and_malformed_subscription_urls() {
         for url in [
             "http://0.0.0.0:9090",
+            "http://127.0.0.1:0",
             "http://user:pass@127.0.0.1:9090",
             "http://127.0.0.1:9090/?x=1",
             "https://127.0.0.1:9090",

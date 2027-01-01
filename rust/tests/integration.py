@@ -607,6 +607,31 @@ class RealChain(unittest.TestCase):
         self.assertTrue(self.h.worker('status')['running'])
         self.assertEqual(self.h.env['http_proxy'], 'http://127.0.0.1:1')
 
+    def test_failed_forwarding_stops_new_core_and_retains_recovery_journal(self):
+        self.add()
+        state = self.h.state()
+        config = (self.h.root / 'conf/config.yaml').read_text()
+        journal = self.h.root / 'runtime/mvp/transaction.json'
+        # A persistent reject rule still leaves the controller reachable.
+        # Keep the listener ports unchanged so this exercises the forwarding deadline.
+        broken = json.loads(config)
+        broken['rules'] = ['MATCH,REJECT']
+        record = dict(state=state, config=json.dumps(broken), running=True, had_state=True)
+        journal.write_text(json.dumps(record))
+        start = time.monotonic()
+        failure = self.h.worker('ensure', ok=False)
+        self.assertIn('本地代理尚未就绪', failure['error'])
+        self.assertLess(time.monotonic() - start, 12)
+        self.assertFalse((self.h.root / 'runtime/mihomo.pid').exists())
+        self.assertFalse(self.h.worker('status')['running'])
+        self.assertTrue(journal.exists())
+        self.assertEqual(self.h.state(), state)
+        record['config'] = config
+        journal.write_text(json.dumps(record))
+        self.h.worker('ensure')
+        self.assertFalse(journal.exists())
+        self.assertEqual(self.h.traffic(), b'UPSTREAM_OK')
+
     def test_interrupted_transaction_recovers_old_selection(self):
         self.add()
         self.h.worker('ensure')
