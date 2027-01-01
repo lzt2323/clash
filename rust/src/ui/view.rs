@@ -3,6 +3,7 @@ use super::{Dialog, Workbench, PAGES};
 use crate::output::{active, clean, clip, delay_label, mode_label, node_label, text};
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::Line;
 use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
 use ratatui::Frame;
 use serde_json::Value;
@@ -394,7 +395,17 @@ impl Workbench {
                     let detail = Rect::new(area.x, frame.area().height - 2, area.width, 1);
                     frame.render_widget(Clear, detail);
                     fill(frame, detail, theme.base);
-                    put(frame, detail.x, detail.y, &label, detail.width, theme.muted);
+                    // The list already shows the prefix. Keep the distinguishing suffix visible.
+                    let line = Line::styled(clean(&label), theme.muted);
+                    if line.width() > detail.width as usize {
+                        put(frame, detail.x, detail.y, "...", 3, theme.muted);
+                        frame.render_widget(
+                            line.right_aligned(),
+                            Rect::new(detail.x + 3, detail.y, detail.width - 3, 1),
+                        );
+                    } else {
+                        frame.render_widget(line, detail);
+                    }
                 }
             }
         }

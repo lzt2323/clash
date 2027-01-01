@@ -119,8 +119,10 @@ class Screen:
 
 
 class Terminal:
-    def __init__(self, directory, cols=80, rows=24, slow=None, no_color=False):
+    def __init__(self, directory, cols=80, rows=24, slow=None, no_color=False, detach=False):
         self.directory = directory
+        app = directory / "app"
+        app.mkdir()
         self.calls_file = directory / "calls.jsonl"
         self.state_file = directory / "state.json"
         self.termios_file = directory / "restored.json"
@@ -178,9 +180,14 @@ slow = json.loads(os.environ.get('TEST_WORKBENCH_SLOW', '{}')).get(action)
 if slow:
     if slow == 'committed':
         path.write_text(json.dumps(state))
+        with open(os.environ['TEST_WORKBENCH_CALLS'], 'a') as log:
+            log.write(json.dumps({'action': 'committed', 'args': [action]}) + '\\n')
     deadline = time.monotonic() + 2.0
     while time.monotonic() < deadline:
         time.sleep(.03)
+    if action in ('select', 'delays_all'):
+        with open(os.environ['TEST_WORKBENCH_CALLS'], 'a') as log:
+            log.write(json.dumps({'action': 'finished', 'args': [action, cancelled]}) + '\\n')
     if cancelled and slow != 'committed':
         print(json.dumps({'ok': False, 'cancelled': True, 'error': '已取消'}))
         sys.exit(0)
@@ -195,7 +202,7 @@ print(json.dumps({'ok': True, 'result': result}, ensure_ascii=False))
         self.decoder = codecs.getincrementaldecoder("utf-8")("replace")
         self.set_size(cols, rows)
         env = dict(os.environ, TERM="xterm-256color", PYTHONDONTWRITEBYTECODE="1",
-                   CLASH_WORKBENCH_WORKER=str(worker), TEST_WORKBENCH_ROOT=str(directory),
+                   CLASH_WORKBENCH_WORKER=str(worker), TEST_WORKBENCH_ROOT=str(app),
                    TEST_WORKBENCH_CALLS=str(self.calls_file), TEST_WORKBENCH_STATE=str(self.state_file),
                    TEST_WORKBENCH_TERMIOS=str(self.termios_file),
                    TEST_WORKBENCH_SLOW=json.dumps(slow or {}))
@@ -203,6 +210,12 @@ print(json.dumps({'ok': True, 'result': result}, ensure_ascii=False))
             env['NO_COLOR'] = '1'
         else:
             env.pop('NO_COLOR', None)
+        if detach:
+            # Without a controlling terminal, losing the PTY alone must release the menu.
+            self.process = subprocess.Popen([env["CLASH_RUST_BINARY"], "--root", str(app), "menu"],
+                                            stdin=self.slave, stdout=self.slave, stderr=self.slave,
+                                            env=env, start_new_session=True)
+            return
         code = "import os,sys,json,termios,subprocess; result=subprocess.call([sys.argv[1],'--root',os.environ['TEST_WORKBENCH_ROOT'],'menu']); open(os.environ['TEST_WORKBENCH_TERMIOS'],'w').write(json.dumps(termios.tcgetattr(0)[3])); sys.exit(result)"
         def session():
             os.setsid()
@@ -266,15 +279,21 @@ print(json.dumps({'ok': True, 'result': result}, ensure_ascii=False))
             self.drain(.05)
         self.process.wait(timeout=.1)
 
+    def hangup(self):
+        os.close(self.master)
+        self.master = None
+        return self.process.wait(timeout=5)
+
     def close(self):
-        if self.process.poll() is None:
+        if self.master is not None and self.process.poll() is None:
             # Keep draining while asking it to exit: a PTY output queue can fill.
             self.send('q')
             try:
                 self.wait_exit(3)
             except subprocess.TimeoutExpired:
                 pass
-        os.close(self.master)
+        if self.master is not None:
+            os.close(self.master)
         os.close(self.slave)
         if self.process.poll() is None:
             self.process.terminate()
@@ -505,41 +524,32 @@ class WorkbenchPTYTests(unittest.TestCase):
         terminal.send('j')
         self.assertIn('线路-0', terminal.screen.text)
         self.assertNotIn('全部节点测速完成', terminal.screen.text)
+        terminal.set_size(30, 12)
+        terminal.wait_for(lambda: '线路-0' in terminal.screen.text and '香港香港' in terminal.screen.text)
+        terminal.send('j')
+        self.assertIn('线路-1', terminal.screen.text)
+        self.assertNotIn('线路-0', terminal.screen.text)
         terminal.quit()
 
     def test_ssh_disconnect_releases_menu_without_a_quit_key(self):
-        # No controlling terminal or SIGHUP. Closing the master alone must end the menu.
-        with tempfile.TemporaryDirectory() as root:
-            app = Path(root) / 'app'
-            app.mkdir()
-            master, slave = pty.openpty()
-            try:
-                fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
-                process = subprocess.Popen([os.environ['CLASH_RUST_BINARY'], '--root', str(app), 'menu'],
-                                           stdin=slave, stdout=slave, stderr=slave,
-                                           start_new_session=True, env=dict(os.environ, TERM='xterm'))
-                try:
-                    screen = Screen(24, 80)
-                    decoder = codecs.getincrementaldecoder('utf-8')('replace')
-                    deadline = time.monotonic() + 5
-                    while '未添加' not in screen.text and time.monotonic() < deadline:
-                        if select.select([master], [], [], .2)[0]:
-                            screen.feed(decoder.decode(os.read(master, 65536)))
-                    self.assertIn('未添加', screen.text)
-                    time.sleep(.2)  # Now idle in the event reader, past the initial status job.
-                    os.close(master)
-                    master = None
-                    self.assertEqual(process.wait(timeout=4), 0)
-                    with (Path(root) / '.app.operation.lock').open('r+') as lock:
-                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                finally:
-                    if process.poll() is None:
-                        process.kill()
-                        process.wait()
-            finally:
-                if master is not None:
-                    os.close(master)
-                os.close(slave)
+        for action, behavior in [(None, None), ('delays_all', 'cancellable'), ('select', 'committed')]:
+            with self.subTest(action=action):
+                terminal = self.terminal(detach=True, slow={action: behavior} if action else {})
+                terminal.wait_for(lambda: 'HK_TEST' in terminal.screen.text)
+                if action == 'delays_all':
+                    terminal.send('t')
+                    terminal.wait_for(lambda: '1/4' in terminal.screen.text)
+                elif action == 'select':
+                    terminal.send('j\r')
+                    terminal.wait_for(lambda: bool(terminal.calls('committed')))
+                self.assertEqual(terminal.hangup(), 0)
+                with (terminal.directory / '.app.operation.lock').open('r+') as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                if action:
+                    self.assertEqual(terminal.calls('signal')[-1]['args'], [action])
+                    self.assertEqual(terminal.calls('finished')[-1]['args'], [action, True])
+                node = json.loads(terminal.state_file.read_text())['node']
+                self.assertEqual(node, 'HK_TEST' if action == 'select' else 'AUTO')
 
     def test_resize_preserves_keyboard_operation_and_eof_restores_terminal(self):
         terminal = self.terminal()
