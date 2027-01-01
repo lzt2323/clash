@@ -119,8 +119,10 @@ class Screen:
 
 
 class Terminal:
-    def __init__(self, directory, cols=80, rows=24, slow=None, no_color=False):
+    def __init__(self, directory, cols=80, rows=24, slow=None, no_color=False, detach=False):
         self.directory = directory
+        app = directory / "app"
+        app.mkdir()
         self.calls_file = directory / "calls.jsonl"
         self.state_file = directory / "state.json"
         self.termios_file = directory / "restored.json"
@@ -168,6 +170,8 @@ elif action in ('start', 'ensure', 'restart'):
     result = '核心已启动'
 elif action == 'delays_all':
     result = {name: 42 for name in ['AUTO'] + state['subscriptions'][0]['nodes']}
+    if request.get('progress'):
+        print(json.dumps(['AUTO', 18, len(result)]), file=sys.stderr, flush=True)
 elif action == 'diagnose':
     result = ['本地模拟诊断正常']
 else:
@@ -176,9 +180,14 @@ slow = json.loads(os.environ.get('TEST_WORKBENCH_SLOW', '{}')).get(action)
 if slow:
     if slow == 'committed':
         path.write_text(json.dumps(state))
+        with open(os.environ['TEST_WORKBENCH_CALLS'], 'a') as log:
+            log.write(json.dumps({'action': 'committed', 'args': [action]}) + '\\n')
     deadline = time.monotonic() + 2.0
     while time.monotonic() < deadline:
         time.sleep(.03)
+    if action in ('select', 'delays_all'):
+        with open(os.environ['TEST_WORKBENCH_CALLS'], 'a') as log:
+            log.write(json.dumps({'action': 'finished', 'args': [action, cancelled]}) + '\\n')
     if cancelled and slow != 'committed':
         print(json.dumps({'ok': False, 'cancelled': True, 'error': '已取消'}))
         sys.exit(0)
@@ -193,12 +202,20 @@ print(json.dumps({'ok': True, 'result': result}, ensure_ascii=False))
         self.decoder = codecs.getincrementaldecoder("utf-8")("replace")
         self.set_size(cols, rows)
         env = dict(os.environ, TERM="xterm-256color", PYTHONDONTWRITEBYTECODE="1",
-                   CLASH_WORKBENCH_WORKER=str(worker), TEST_WORKBENCH_ROOT=str(directory),
+                   CLASH_WORKBENCH_WORKER=str(worker), TEST_WORKBENCH_ROOT=str(app),
                    TEST_WORKBENCH_CALLS=str(self.calls_file), TEST_WORKBENCH_STATE=str(self.state_file),
                    TEST_WORKBENCH_TERMIOS=str(self.termios_file),
                    TEST_WORKBENCH_SLOW=json.dumps(slow or {}))
         if no_color:
             env['NO_COLOR'] = '1'
+        else:
+            env.pop('NO_COLOR', None)
+        if detach:
+            # Without a controlling terminal, losing the PTY alone must release the menu.
+            self.process = subprocess.Popen([env["CLASH_RUST_BINARY"], "--root", str(app), "menu"],
+                                            stdin=self.slave, stdout=self.slave, stderr=self.slave,
+                                            env=env, start_new_session=True)
+            return
         code = "import os,sys,json,termios,subprocess; result=subprocess.call([sys.argv[1],'--root',os.environ['TEST_WORKBENCH_ROOT'],'menu']); open(os.environ['TEST_WORKBENCH_TERMIOS'],'w').write(json.dumps(termios.tcgetattr(0)[3])); sys.exit(result)"
         def session():
             os.setsid()
@@ -262,15 +279,21 @@ print(json.dumps({'ok': True, 'result': result}, ensure_ascii=False))
             self.drain(.05)
         self.process.wait(timeout=.1)
 
+    def hangup(self):
+        os.close(self.master)
+        self.master = None
+        return self.process.wait(timeout=5)
+
     def close(self):
-        if self.process.poll() is None:
+        if self.master is not None and self.process.poll() is None:
             # Keep draining while asking it to exit: a PTY output queue can fill.
             self.send('q')
             try:
                 self.wait_exit(3)
             except subprocess.TimeoutExpired:
                 pass
-        os.close(self.master)
+        if self.master is not None:
+            os.close(self.master)
         os.close(self.slave)
         if self.process.poll() is None:
             self.process.terminate()
@@ -426,6 +449,108 @@ class WorkbenchPTYTests(unittest.TestCase):
         self.assertIn('REPLACED', terminal.screen.text)
         terminal.quit()
 
+    def test_wide_list_and_resize_preserve_the_selected_node(self):
+        terminal = self.terminal(182, 38)
+        state = json.loads(terminal.state_file.read_text())
+        state['subscriptions'][0]['nodes'] = [f'节点-{n:02d}' for n in range(1, 43)]
+        terminal.state_file.write_text(json.dumps(state))
+        terminal.send('r')
+        terminal.wait_for(lambda: '节点-42' in terminal.screen.text)
+        self.assertEqual(terminal.screen.text.count('节点-'), 42)
+        terminal.send('j' * 30)
+        terminal.set_size(130, 20)
+        terminal.wait_for(lambda: '节点-30' in terminal.screen.text)
+        terminal.send('p')
+        self.assertEqual(terminal.screen.text.count('节点-'), 27)
+        terminal.send('n')
+        terminal.set_size(30, 12)
+        terminal.wait_for(lambda: '节点-30' in terminal.screen.text)
+        self.assertFalse(terminal.calls('select'))
+        terminal.send('\r')
+        terminal.wait_for(lambda: bool(terminal.calls('select')))
+        self.assertEqual(terminal.calls('select')[-1]['args'], ['节点-30'])
+        terminal.quit()
+
+    def test_tiny_terminal_cannot_confirm_hidden_action(self):
+        terminal = self.terminal()
+        terminal.send('x')
+        terminal.set_size(22, 8)
+        terminal.wait_for(lambda: '请扩大' in terminal.screen.text)
+        terminal.send('\t\r')
+        self.assertFalse(terminal.calls('stop'))
+        terminal.set_size(30, 12)
+        terminal.wait_for(lambda: '停止核心' in terminal.screen.text)
+        terminal.send('\r')
+        self.assertFalse(terminal.calls('stop'))
+        terminal.quit()
+
+    def test_progress_precedes_complete_results_and_survives_resize(self):
+        terminal = self.terminal(130, 20, slow={'delays_all': 'slow'})
+        terminal.send('t')
+        terminal.wait_for(lambda: '1/4' in terminal.screen.text)
+        self.assertIn('18 ms', terminal.screen.text)
+        self.assertNotIn('全部节点测速完成', terminal.screen.text)
+        terminal.set_size(40, 12)
+        terminal.wait_for(lambda: '1/4' in terminal.screen.text)
+        terminal.wait_for(lambda: '全部节点测速完成' in terminal.screen.text)
+        self.assertEqual(terminal.screen.text.count('42 ms'), 4)
+        terminal.quit()
+
+    def test_last_subscription_warning_survives_long_name_in_smallest_dialog(self):
+        terminal = self.terminal(30, 12)
+        state = json.loads(terminal.state_file.read_text())
+        state['subscriptions'] = state['subscriptions'][:1]
+        state['name'] = state['subscriptions'][0]['name'] = '订阅' * 30
+        terminal.state_file.write_text(json.dumps(state))
+        terminal.send('r')
+        terminal.wait_for(lambda: '订阅订...' in terminal.screen.text)
+        terminal.send('3d')
+        self.assertIn('删除订阅', terminal.screen.text)
+        self.assertIn('核心将停止', terminal.screen.text)
+        self.assertIn('clash off', terminal.screen.text)
+        terminal.send('\r')
+        self.assertFalse(terminal.calls('remove'))
+        terminal.quit()
+
+    def test_moving_after_measurement_reveals_long_node_suffix(self):
+        terminal = self.terminal(130, 20)
+        state = json.loads(terminal.state_file.read_text())
+        state['subscriptions'][0]['nodes'] = ['香港' * 14 + f'线路-{i}' for i in range(40)]
+        terminal.state_file.write_text(json.dumps(state))
+        terminal.send('r')
+        terminal.wait_for(lambda: '香港香港' in terminal.screen.text)
+        terminal.send('t')
+        terminal.wait_for(lambda: '全部节点测速完成' in terminal.screen.text)
+        terminal.send('j')
+        self.assertIn('线路-0', terminal.screen.text)
+        self.assertNotIn('全部节点测速完成', terminal.screen.text)
+        terminal.set_size(30, 12)
+        terminal.wait_for(lambda: '线路-0' in terminal.screen.text and '香港香港' in terminal.screen.text)
+        terminal.send('j')
+        self.assertIn('线路-1', terminal.screen.text)
+        self.assertNotIn('线路-0', terminal.screen.text)
+        terminal.quit()
+
+    def test_ssh_disconnect_releases_menu_without_a_quit_key(self):
+        for action, behavior in [(None, None), ('delays_all', 'cancellable'), ('select', 'committed')]:
+            with self.subTest(action=action):
+                terminal = self.terminal(detach=True, slow={action: behavior} if action else {})
+                terminal.wait_for(lambda: 'HK_TEST' in terminal.screen.text)
+                if action == 'delays_all':
+                    terminal.send('t')
+                    terminal.wait_for(lambda: '1/4' in terminal.screen.text)
+                elif action == 'select':
+                    terminal.send('j\r')
+                    terminal.wait_for(lambda: bool(terminal.calls('committed')))
+                self.assertEqual(terminal.hangup(), 0)
+                with (terminal.directory / '.app.operation.lock').open('r+') as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                if action:
+                    self.assertEqual(terminal.calls('signal')[-1]['args'], [action])
+                    self.assertEqual(terminal.calls('finished')[-1]['args'], [action, True])
+                node = json.loads(terminal.state_file.read_text())['node']
+                self.assertEqual(node, 'HK_TEST' if action == 'select' else 'AUTO')
+
     def test_resize_preserves_keyboard_operation_and_eof_restores_terminal(self):
         terminal = self.terminal()
         terminal.set_size(40, 24)
@@ -461,14 +586,16 @@ class WorkbenchPTYTests(unittest.TestCase):
 
     def test_no_color_uses_no_colored_foreground_codes(self):
         terminal = self.terminal(no_color=True)
+        terminal.send("3a")
+        terminal.send("\x1bq")
         import re
         codes = re.findall(rb'\x1b\[([0-9;]*)m', bytes(terminal.raw))
         for code in codes:
             params = [int(number or 0) for number in code.split(b';')]
             # xterm's terminfo startup/reset emits its default white foreground.
-            self.assertFalse(any(30 <= number <= 36 or 90 <= number <= 97 or number == 38
+            self.assertFalse(any(30 <= number <= 36 or 90 <= number <= 97 or 40 <= number <= 48 or number == 38
                                  for number in params), code)
-        terminal.quit()
+        terminal.wait_exit()
 
     def test_settings_interval_form_and_backup_actions(self):
         terminal = self.terminal()

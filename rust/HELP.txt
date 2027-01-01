@@ -30,6 +30,7 @@ Clash Linux · 终端代理管理
   clash logs [--follow]    查看日志
 
 工作台：← → / Tab 切换区域；导航区 ↑ ↓ 即时预览，Enter 进入内容。
+n/p 翻页，* 使用中，> 当前光标。
 1-5 切换任务，第 5 页为设置与备份；/ 搜索；t 全部测速；a 添加；u 更新；e 改地址；d 删除。
 s 启动；x 停止；r 刷新；诊断页 R 重启；Esc 取消并返回；q 退出。
 停止 / 重启 / 删除有确认提示，默认取消；订阅链接输入始终隐藏。
@@ -37,4 +38,4 @@ s 启动；x 停止；r 刷新；诊断页 R 重启；Esc 取消并返回；q �
 当前 shell 的代理变量只能由 shell 修改，首次运行 clash shell-init 后按提示 source。
 也可执行 eval "$(./clash on)" / eval "$(./clash off)"。
 每个 SSH 会话单独开启代理；clash off 保持核心运行，clash stop 影响所有会话。
-订阅仅支持 Clash/Mihomo provider YAML；首个订阅自动使用，后续添加不切换。
+订阅支持 Clash/Mihomo YAML、节点列表和单层 Base64；首个订阅自动使用，后续添加不切换。

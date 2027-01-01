@@ -1,6 +1,6 @@
 # Clash Linux · 使用与开发
 
-独立 Rust 管理程序，当前版本 0.7.0。日常运行不需要 Python、Rust、Cargo、Node.js 或额外 TUI 动态库；Mihomo 保持独立。
+独立 Rust 管理程序，当前版本 0.8.0。日常运行不需要 Python、Rust、Cargo、Node.js 或额外 TUI 动态库；Mihomo 保持独立。
 
 ## 一键安装
 
@@ -29,7 +29,7 @@ bash install.sh --archive /path/clash-linux-rust-x86_64-unknown-linux-gnu.tar.gz
 
 本地安装默认读取压缩包旁的 `.sha256`，也可显式传入 `--sha256 HASH`。`--core /path/mihomo`、`--import-data /old/install`、`--skip-core` 仅用于新安装；`--no-shell` 可跳过 shell 集成。已安装时再次运行会复用现有升级 / 回滚机制，不覆盖已有回滚备份。
 
-需要固定版本时，可使用 [0.7.0 安装脚本](https://sub.lzt23.com/clash/rust-v0.7.0/install.sh) 和 [校验清单](https://sub.lzt23.com/clash/rust-v0.7.0/SHA256SUMS)。下载与重定向均要求 HTTPS，校验失败立即停止。
+需要固定版本时，可使用 [0.8.0 安装脚本](https://sub.lzt23.com/clash/rust-v0.8.0/install.sh) 和 [校验清单](https://sub.lzt23.com/clash/rust-v0.8.0/SHA256SUMS)。下载与重定向均要求 HTTPS，校验失败立即停止。
 
 如需保留原有镜像，可设置 `CLASH_INSTALL_BASE_URL` 指向包含精简包及其 `.sha256` 的 HTTPS 目录。它优先于 `CLASH_INSTALL_REPOSITORY=owner/repo`。两个覆盖选项都沿用原精简包文件名，首次安装还需下载核心或提供 `--core`。使用本地完整包时无需另备核心。
 
@@ -92,11 +92,11 @@ clash
 
 Bash/Zsh 的当前环境只能由 shell 改变；独立程序 `on/off` 输出环境脚本。未安装集成时使用 `eval "$(/path/to/clash on)"`。新 SSH 会话单独运行 `clash on`；`off` 保留核心运行，`stop` 影响所有依赖此核心的会话。
 
-## MVP 交互
+## 终端交互
 
-- 分栏工作台与原 MVP 使用相同的任务和快捷键。70 列以上为左右分栏，窄屏为顶部任务导航；最小 30 列、18 行。
+- 窗口至少 96 列、18 行时显示侧栏，较窄或较矮时显示顶部导航。最小可操作尺寸为 30 列、12 行。再缩小时只接受退出，放大可恢复操作。设置 `NO_COLOR=1` 可禁用配色。
 - 左右键 / Tab 切换区域；导航区上下键即时预览，不执行后台操作；Enter 进入内容区，内容区 Enter 执行。
-- `1` 节点：上下选择、`/` 搜索、`t` 全部测速（搜索不缩小测速范围）。
+- `1` 节点：节点按从上到下的顺序自动分成 1 至 3 列。上下移动光标，`n` / `p` 翻页，`>` 标出光标位置，`*` 标出当前使用的节点。按 Enter 应用，`/` 搜索，`t` 逐个显示全部节点的测速结果和进度，搜索不缩小测速范围。
 - `2` 模式：规则 / 全局 / 直连；规则默认私网直连，其他走代理。
 - `3` 订阅：`a` 添加、Enter 使用、`u` 更新、`e` 编辑地址、`d` 删除；首个自动使用，后续添加不切换。删除当前订阅会切换到其他订阅；删除最后一项会停止核心、清空托管配置，之后可重新添加。确认默认取消。
 - `4` 诊断：重新检测、确认后重启 / 停止。
@@ -144,7 +144,7 @@ clash uninstall --purge  # 删除当前安装及数据
 Rust 发行源尚未公开发布。在线检查 / 升级可用 `CLASH_RUST_RELEASE_URL=https://.../latest.json` 配置专用元数据；不会使用现有 Python 发行源。元数据格式：
 
 ```json
-{"format":1,"implementation":"rust","version":"0.7.0","assets":{"x86_64":{"url":"https://example.com/release.tar.gz","sha256":"64位SHA-256"}}}
+{"format":1,"implementation":"rust","version":"0.8.0","assets":{"x86_64":{"url":"https://example.com/release.tar.gz","sha256":"64位SHA-256"}}}
 ```
 
 升级保留配置、订阅、Mihomo 和运行状态。旧管理程序保存在安装目录同级的 `.安装目录名.rust-previous`；回滚使用当前数据。已有备份时下一次升级会要求先将备份移走，避免静默丢弃备份。恢复失败的版本保留在同级 `.clash-rust-upgrade-*.failed` 目录中，供检查。
@@ -164,7 +164,7 @@ CLASH_RUST_BINARY="$PWD/target/release/clash" python3 -B tests/integration.py
 CLASH_RUST_BINARY="$PWD/target/release/clash" python3 -B tests/pty_test.py
 ```
 
-Linux 上设置 `MIHOMO_BINARY=/path/mihomo`，integration.py 会使用真实核心、本地订阅和本地代理测试流量、切换、恢复、取消及端口冲突。17 项 PTY 测试运行真实 Rust 界面和模拟工作进程，覆盖键盘、窄屏、隐藏粘贴、部分更新、取消、终端恢复及设置页。自动测试无需真实订阅。
+Linux 上设置 `MIHOMO_BINARY=/path/mihomo`，integration.py 会使用真实核心、本地订阅和本地代理测试流量、切换、恢复、取消及端口冲突。23 项 PTY 测试运行真实 Rust 界面和模拟工作进程，覆盖键盘、多列与缩放、断线退出、测速进度、隐藏粘贴、部分更新、取消、终端恢复及设置页。自动测试无需真实订阅。
 
 对比两个同平台优化构建时，用同一个 Mihomo 和回环 HTTP 服务交替运行。每次新建目录，计时包括启动管理程序、下载、核心校验和写入配置。1 和 300 节点按指定次数运行，空列表各运行 3 次。该指标不衡量代理转发速度。
 

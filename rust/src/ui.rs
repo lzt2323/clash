@@ -1,25 +1,25 @@
+mod view;
+
 use crate::manager::Manager;
-use crate::output::{active, clean, clip, delay_label, mode_label, node_label, text, MODES};
+use crate::output::{active, clean, node_label, text, MODES};
 use crate::storage::Cancellation;
 use anyhow::{bail, Context, Result};
 use crossterm::event::{self, Event, KeyCode as K, KeyEvent, KeyEventKind, KeyModifiers};
-use ratatui::layout::Rect;
-use ratatui::style::{Color, Modifier, Style};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
-use ratatui::Frame;
 use serde_json::{json, Value};
 use std::fs::File;
-use std::io::{IsTerminal, Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, IsTerminal, Read, Seek, SeekFrom, Write};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::Ordering;
+use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
-use unicode_width::UnicodeWidthStr;
 
 const PAGES: [&str; 5] = ["节点", "模式", "订阅", "诊断", "设置与备份"];
 pub struct Worker {
     pub action: String,
     process: Child,
     output: File,
+    progress: Option<Receiver<(String, Value, usize)>>,
+    total: usize,
     pub started: Instant,
     pub cancelled: bool,
     finished: bool,
@@ -30,6 +30,7 @@ impl Worker {
         let executable = std::env::var_os("CLASH_WORKBENCH_WORKER")
             .map(std::path::PathBuf::from)
             .unwrap_or(std::env::current_exe()?);
+        let measure = action == "delays_all";
         let mut process = Command::new(executable)
             .arg("--root")
             .arg(&manager.root)
@@ -37,10 +38,32 @@ impl Worker {
             .current_dir(&manager.root)
             .stdin(Stdio::piped())
             .stdout(output.try_clone()?)
-            .stderr(Stdio::null())
+            .stderr(if measure {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .spawn()
             .context("无法启动后台操作，请检查安装。")?;
-        let payload = serde_json::to_vec(&json!({"action":action,"args":args}))?;
+        let progress = process.stderr.take().map(|pipe| {
+            // Drain the pipe even while a dialog is open or the UI is waiting for cancellation.
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                for line in BufReader::new(pipe).lines().map_while(Result::ok) {
+                    if let Ok(sample) = serde_json::from_str(&line) {
+                        if tx.send(sample).is_err() {
+                            break;
+                        }
+                    }
+                }
+            });
+            rx
+        });
+        let mut request = json!({"action":action,"args":args});
+        if measure {
+            request["progress"] = json!(true);
+        }
+        let payload = serde_json::to_vec(&request)?;
         if payload.len() > 65535 {
             let _ = process.kill();
             let _ = process.wait();
@@ -60,6 +83,8 @@ impl Worker {
             action: action.into(),
             process,
             output,
+            progress,
+            total: 0,
             started: Instant::now(),
             cancelled: false,
             finished: false,
@@ -142,6 +167,7 @@ pub struct Workbench {
     quitting: bool,
     running: bool,
     rows: usize,
+    too_small: bool,
 }
 impl Default for Workbench {
     fn default() -> Self {
@@ -162,7 +188,8 @@ impl Default for Workbench {
             diagnose: false,
             quitting: false,
             running: true,
-            rows: 8,
+            rows: 1,
+            too_small: false,
         }
     }
 }
@@ -178,6 +205,9 @@ impl Workbench {
         }
         match Worker::start(manager, action, args) {
             Ok(job) => {
+                if action == "delays_all" {
+                    self.delays.clear();
+                }
                 self.job = Some(job);
                 self.job_label = label.into();
                 true
@@ -190,6 +220,12 @@ impl Workbench {
     }
     fn poll(&mut self, manager: &Manager) -> Result<()> {
         if let Some(job) = self.job.as_mut() {
+            if let Some(progress) = &job.progress {
+                for (name, delay, total) in progress.try_iter() {
+                    job.total = total;
+                    self.delays.insert(name, delay);
+                }
+            }
             if let Some(payload) = job.poll()? {
                 let action = job.action.clone();
                 self.job = None;
@@ -222,7 +258,7 @@ impl Workbench {
                                 }
                                 self.state = result.clone();
                                 if self.message == "正在读取状态..." {
-                                    self.notice("状态已读取。选择项目后按 Enter 执行。", false);
+                                    self.notice("", false);
                                 }
                             }
                         }
@@ -598,6 +634,12 @@ impl Workbench {
             self.key(manager, plain);
             return;
         }
+        if self.too_small {
+            if matches!(key.code, K::Char('q' | 'Q')) || ctrl(key, 'd') || ctrl(key, 'c') {
+                self.quit();
+            }
+            return;
+        }
         if ctrl(key, 'd') {
             self.dialog = None;
             self.quit();
@@ -616,6 +658,20 @@ impl Workbench {
                 self.notice("已返回任务导航。", false);
             }
             return;
+        }
+        if !self.error
+            && matches!(
+                key.code,
+                K::Up
+                    | K::Down
+                    | K::Home
+                    | K::End
+                    | K::PageUp
+                    | K::PageDown
+                    | K::Char('j' | 'k' | 'n' | 'p' | 'g')
+            )
+        {
+            self.message.clear();
         }
         match key.code {
             K::Char('q' | 'Q') => self.quit(),
@@ -666,16 +722,25 @@ impl Workbench {
                             self.submit(manager, "update", vec![item["id"].clone()], "更新订阅");
                         }
                         'e' => self.form("edit", text(&item, "id")),
-                        _ => self.confirm(
-                            "删除订阅",
-                            &format!("删除“{}”？{}", clean(text(&item, "name")),
-                                if item["id"] != self.state["active"] { "将移除此订阅记录。" }
-                                else if self.state["subscriptions"].as_array().is_some_and(|s| s.len() == 1) {
-                                    "最后一个订阅被删除后，核心将停止。请运行 clash off 清理终端代理。"
-                                } else { "将切换到其他订阅。" }),
-                            "remove",
-                            vec![item["id"].clone()],
-                        ),
+                        _ => {
+                            let impact = if item["id"] != self.state["active"] {
+                                "将移除此订阅记录。"
+                            } else if self.state["subscriptions"]
+                                .as_array()
+                                .is_some_and(|s| s.len() == 1)
+                            {
+                                "这是最后一个订阅。\n删除后核心将停止。\n请运行 clash off 清理终端代理。"
+                            } else {
+                                "将切换到其他订阅。"
+                            };
+                            // The title may be truncated. Keep consequences in the body.
+                            self.confirm(
+                                &format!("删除订阅  {}", clean(text(&item, "name"))),
+                                impact,
+                                "remove",
+                                vec![item["id"].clone()],
+                            );
+                        }
                     }
                 }
             }
@@ -692,460 +757,36 @@ impl Workbench {
             self.running = false;
         }
     }
-    pub fn render(&mut self, frame: &mut Frame) {
-        let area = frame.area();
-        let w = area.width;
-        let h = area.height;
-        let accent = if std::env::var_os("NO_COLOR").is_some() {
-            Style::default()
-        } else {
-            Style::default().fg(Color::Cyan)
-        };
-        let bold = Style::default().add_modifier(Modifier::BOLD);
-        let reverse = Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD);
-        if w < 30 || h < 18 {
-            put(frame, 0, 0, "CLASH", w, bold);
-            paragraph(
-                frame,
-                Rect::new(0, 2, w, h.saturating_sub(4)),
-                "终端较小，请扩大至至少 30 列、18 行。q 退出。",
-                Style::default(),
-            );
-            return;
-        }
-        put(frame, 1, 0, "CLASH · 终端工作台", w - 2, bold);
-        let status = if self.state["running"] == true {
-            "就绪"
-        } else {
-            "未运行或接口异常"
-        };
-        put(
-            frame,
-            1,
-            1,
-            &format!(
-                "核心：{status}   当前终端代理：{}",
-                text(&self.state, "shell_proxy")
-            ),
-            w - 2,
-            Style::default(),
-        );
-        put(
-            frame,
-            1,
-            2,
-            &format!(
-                "订阅：{}   模式：{}   节点：{}",
-                text(&self.state, "name"),
-                mode_label(text(&self.state, "mode")),
-                node_label(text(&self.state, "node"))
-            ),
-            w - 2,
-            Style::default(),
-        );
-        line(frame, 0, 3, w);
-        let wide = w >= 70;
-        let top = if wide { 4 } else { 9 };
-        let bottom = h - 5;
-        let x = if wide { 20 } else { 1 };
-        let width = w - x - 1;
-        if wide {
-            put(frame, 1, top, "任务", 16, bold);
-            for (i, name) in PAGES.iter().enumerate() {
-                put(
-                    frame,
-                    1,
-                    top + 2 + i as u16,
-                    &format!(
-                        "{} {} {name}",
-                        if self.page == i {
-                            if self.nav {
-                                ">"
-                            } else {
-                                "*"
-                            }
-                        } else {
-                            " "
-                        },
-                        i + 1
-                    ),
-                    16,
-                    if self.page == i {
-                        if self.nav {
-                            reverse
-                        } else {
-                            accent
-                        }
-                    } else {
-                        Style::default()
-                    },
-                );
-            }
-            for y in top..=bottom {
-                put(frame, 18, y, "│", 1, Style::default());
-            }
-            if bottom - top >= 11 {
-                put(frame, 1, top + 8, "核心操作", 16, bold);
-                put(frame, 1, top + 9, "s 启动", 16, Style::default());
-                put(frame, 1, top + 10, "x 停止", 16, Style::default());
-            }
-        } else {
-            for (i, name) in PAGES.iter().enumerate() {
-                put(
-                    frame,
-                    1 + (i % 2) as u16 * (w / 2),
-                    5 + (i / 2) as u16,
-                    &format!("{} {name}", i + 1),
-                    w / 2 - 1,
-                    if i == self.page {
-                        reverse
-                    } else {
-                        Style::default()
-                    },
-                );
-            }
-            line(frame, 0, 8, w);
-        }
-        let list_start = top + if wide { 3 } else { 2 };
-        let detail = if bottom - list_start + 1 >= 7 {
-            bottom - 4
-        } else {
-            bottom + 1
-        };
-        self.rows = (detail - list_start).clamp(1, 8) as usize;
-        let items = self.items();
-        self.indices[self.page] = self.indices[self.page].min(items.len().saturating_sub(1));
-        let index = self.indices[self.page];
-        let offset = index / self.rows * self.rows;
-        put(
-            frame,
-            x,
-            top,
-            PAGES[self.page],
-            width,
-            accent.add_modifier(Modifier::BOLD),
-        );
-        let summary = if self.page == 0 && !self.query.is_empty() {
-            format!("搜索：{}", self.query)
-        } else {
-            format!(
-                "共 {} 项   第 {}/{} 页",
-                items.len(),
-                offset / self.rows + 1,
-                items.len().div_ceil(self.rows).max(1)
-            )
-        };
-        put(frame, x, top + 1, &summary, width, Style::default());
-        if wide {
-            line(frame, x, top + 2, width);
-        }
-        if items.is_empty() {
-            paragraph(
-                frame,
-                Rect::new(x, list_start, width, self.rows as u16),
-                if self.page == 0 && active(&self.state).is_some() {
-                    "没有匹配的节点，按 / 修改搜索。"
-                } else {
-                    "尚未添加订阅，按 3 再按 a 添加。"
-                },
-                Style::default(),
-            );
-        }
-        for (position, item) in items.iter().skip(offset).take(self.rows).enumerate() {
-            let focused = !self.nav && offset + position == index;
-            let current = match self.page {
-                0 => *item == self.state["node"],
-                1 => item["id"] == self.state["mode"],
-                2 => item["id"] == self.state["active"],
-                _ => false,
-            };
-            let label = if self.page == 0 {
-                node_label(item.as_str().unwrap_or(""))
-            } else {
-                clean(text(item, "name"))
-            };
-            let mut label = format!(
-                "{} {} {label}",
-                if focused { ">" } else { " " },
-                if current { "*" } else { " " }
-            );
-            if self.page == 0 && width >= 42 {
-                let left = clip(&label, (width - 14) as usize);
-                label = format!(
-                    "{left}{}{}",
-                    " ".repeat((width as usize - 14).saturating_sub(left.width()).max(1)),
-                    delay_label(self.delays.get(item.as_str().unwrap_or("")))
-                );
-            }
-            put(
-                frame,
-                x,
-                list_start + position as u16,
-                &label,
-                width,
-                if focused { reverse } else { Style::default() },
-            );
-        }
-        if detail <= bottom {
-            line(frame, x, detail, width);
-            put(frame, x, detail, " 所选项目 ", width, bold);
-            let selected = items.get(index);
-            let body = match (self.page, selected) {
-                (0, Some(item)) => format!(
-                    "{}\n延迟：{}\nEnter 使用  / 搜索  t 全部测速",
-                    node_label(item.as_str().unwrap_or("")),
-                    delay_label(self.delays.get(item.as_str().unwrap_or("")))
-                ),
-                (1, Some(item)) => format!(
-                    "{}\n{}\n模式只影响接入核心的流量。",
-                    text(item, "name"),
-                    text(item, "description")
-                ),
-                (2, Some(item)) => format!(
-                    "{} · {} 个节点\n更新时间：{}\nEnter 使用  u 更新  e 编辑  d 删除",
-                    clean(text(item, "name")),
-                    item["nodes"].as_array().map_or(0, Vec::len),
-                    clean(text(item, "updated"))
-                ),
-                (3, _) => self.diagnostics.join("\n"),
-                (4, _) => format!(
-                    "间隔：30m / 6h / 1d，off 关闭\n最近更新：{}\nEnter 设置；选择备份后可确认恢复",
-                    self.state["maintenance"]["last_run"]["message"]
-                        .as_str()
-                        .unwrap_or("暂无记录")
-                ),
-                _ => "先添加订阅，再选择节点。\n启动核心不会修改当前终端代理。".into(),
-            };
-            paragraph(
-                frame,
-                Rect::new(x, detail + 1, width, bottom - detail),
-                &body,
-                Style::default(),
-            );
-        }
-        let message = if let Some(job) = &self.job {
-            if job.cancelled {
-                "正在取消，等待安全结束。".into()
-            } else {
-                format!(
-                    "[进行中 {}s] {}；可浏览，q 等待完成后退出",
-                    job.started.elapsed().as_secs(),
-                    self.job_label
-                )
-            }
-        } else {
-            self.message.clone()
-        };
-        let style = if self.error {
-            Style::default().fg(Color::Red)
-        } else {
-            Style::default()
-        };
-        let long_error = self.job.is_none() && self.error && message.width() > (w - 2) as usize;
-        if long_error {
-            paragraph(frame, Rect::new(1, h - 4, w - 2, 2), &message, style);
-        } else {
-            put(frame, 1, h - 4, &message, w - 2, style);
-            let context = match self.page {
-                0 => "Enter 使用  / 搜索  t 全测",
-                1 => "Enter 应用模式",
-                2 => "Enter 使用  a 添加  u 更新  e 编辑  d 删除",
-                3 => "Enter 执行  r 重新检测  R 重启",
-                _ => "Enter 设置或执行  r 刷新",
-            };
-            put(
-                frame,
-                1,
-                h - 3,
-                &if self.nav {
-                    "↑↓/jk 切换任务并预览  →/Tab/Enter 进入内容".into()
-                } else {
-                    format!("←→/Tab 区域  ↑↓/jk 浏览  {context}")
-                },
-                w - 2,
-                Style::default(),
-            );
-        }
-        put(
-            frame,
-            1,
-            h - 2,
-            "1-5 任务  s 启动  x 停止  Esc 返回  ? 帮助  q 退出",
-            w - 2,
-            Style::default(),
-        );
-        if let Some(dialog) = &self.dialog {
-            render_dialog(frame, dialog, accent, reverse);
-        }
-    }
 }
 
 fn ctrl(key: KeyEvent, c: char) -> bool {
     key.code == K::Char(c) && key.modifiers.contains(KeyModifiers::CONTROL)
 }
-fn put(frame: &mut Frame, x: u16, y: u16, value: &str, width: u16, style: Style) {
-    let area = frame.area();
-    if y >= area.height || x >= area.width {
-        return;
-    }
-    let width = width.min(area.width - x);
-    frame.render_widget(
-        Paragraph::new(clip(value, width as usize)).style(style),
-        Rect::new(x, y, width, 1),
-    );
-}
-fn paragraph(frame: &mut Frame, area: Rect, value: &str, style: Style) {
-    let lines = value.split('\n').map(clean).collect::<Vec<_>>().join("\n");
-    frame.render_widget(
-        Paragraph::new(lines)
-            .wrap(Wrap { trim: false })
-            .style(style),
-        area,
-    );
-}
-fn line(frame: &mut Frame, x: u16, y: u16, width: u16) {
-    put(
-        frame,
-        x,
-        y,
-        &"─".repeat(width as usize),
-        width,
-        Style::default(),
-    );
-}
-fn render_dialog(frame: &mut Frame, dialog: &Dialog, accent: Style, reverse: Style) {
-    let area = frame.area();
-    let width = 58.min(area.width - 4);
-    let height = if matches!(dialog, Dialog::Help) {
-        12
-    } else {
-        10
-    }
-    .min(area.height - 4);
-    let rect = Rect::new(
-        (area.width - width) / 2,
-        (area.height - height) / 2,
-        width,
-        height,
-    );
-    frame.render_widget(Clear, rect);
-    frame.render_widget(
-        Block::default().borders(Borders::TOP | Borders::BOTTOM),
-        rect,
-    );
-    let x = rect.x + 2;
-    let y = rect.y;
-    let inner = width - 4;
-    match dialog {
-        Dialog::Help => {
-            put(frame, x, y + 1, "帮助", inner, accent);
-            paragraph(frame,Rect::new(x,y+2,inner,height-3),"1-5 切换任务；←→/Tab 切换区域\n导航：↑↓/jk 预览，Enter 进入\n列表：↑↓/jk 浏览，Enter 执行\n/ 搜索；t 全部节点测速；5 设置与备份\na 添加，u 更新，e 改地址，d 删除\ns 启动核心；x 停止核心\nq 退出；Esc 返回或关闭\n* 当前使用，> 光标所选\n启动核心后，clash on 启用终端代理",Style::default());
-        }
-        Dialog::Confirm {
-            title, body, yes, ..
-        } => {
-            put(frame, x, y + 1, title, inner, accent);
-            paragraph(
-                frame,
-                Rect::new(x, y + 3, inner, height - 6),
-                body,
-                Style::default(),
-            );
-            put(
-                frame,
-                x,
-                y + height - 3,
-                "[取消]",
-                10,
-                if !yes { reverse } else { Style::default() },
-            );
-            put(
-                frame,
-                x + 10,
-                y + height - 3,
-                "[确认]",
-                inner - 10,
-                if *yes { reverse } else { Style::default() },
-            );
-            put(
-                frame,
-                x,
-                y + height - 2,
-                "Tab 切换  Enter 执行  Esc 取消",
-                inner,
-                Style::default(),
-            );
-        }
-        Dialog::Form {
-            kind,
-            field,
-            value,
-            error,
-            ..
-        } => {
-            put(
-                frame,
-                x,
-                y + 1,
-                if kind == "add" {
-                    "添加订阅"
-                } else if kind == "edit" {
-                    "编辑订阅地址"
-                } else if kind == "auto_update" {
-                    "自动更新间隔"
-                } else if kind == "backup_keep" {
-                    "备份保留份数"
-                } else {
-                    "搜索节点"
-                },
-                inner,
-                accent,
-            );
-            put(
-                frame,
-                x,
-                y + 3,
-                if field == "auto_update" {
-                    "输入 30m / 6h / 1d，off 关闭"
-                } else if field == "backup_keep" {
-                    "输入保留份数：1–100"
-                } else if field == "name" {
-                    "订阅名称"
-                } else if field == "url" {
-                    "订阅地址（隐藏）"
-                } else {
-                    "搜索词（留空显示全部）"
-                },
-                inner,
-                Style::default(),
-            );
-            let mut displayed = if field == "url" {
-                "*".repeat(value.chars().count().min((inner - 2) as usize))
-            } else {
-                clean(value)
-            };
-            while displayed.width() > (inner - 2) as usize {
-                displayed.remove(0);
+
+// Crossterm 0.28 can loop inside read() when SSH closes a PTY. Keep the
+// main thread able to release its operation lock and finish any transaction.
+fn terminal_events() -> std::io::Result<Receiver<Event>> {
+    let (tx, rx) = mpsc::sync_channel(16);
+    std::thread::Builder::new().spawn(move || {
+        while let Ok(event) = event::read() {
+            if tx.send(event).is_err() {
+                break;
             }
-            put(frame, x, y + 4, &format!("> {displayed}"), inner, reverse);
-            put(
-                frame,
-                x,
-                y + 6,
-                error,
-                inner,
-                Style::default().fg(Color::Red),
-            );
-            put(
-                frame,
-                x,
-                y + height - 2,
-                "Enter 继续  Esc 取消  Ctrl+U 清空",
-                inner,
-                Style::default(),
-            );
         }
-    }
+    })?;
+    Ok(rx)
+}
+
+fn disconnected() -> bool {
+    // A PTY can still pass isatty() after the SSH client has closed its end.
+    let mut stdin = libc::pollfd {
+        fd: libc::STDIN_FILENO,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: poll receives exactly one live descriptor and never blocks.
+    let ready = unsafe { libc::poll(&mut stdin, 1, 0) };
+    ready > 0 && stdin.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
 }
 
 pub fn run(manager: &Manager) -> Result<()> {
@@ -1158,47 +799,36 @@ pub fn run(manager: &Manager) -> Result<()> {
         .context("当前终端无法打开工作台，请检查 TERM 或使用 clash menu --plain。")?;
     let result = (|| -> Result<()> {
         crossterm::execute!(std::io::stdout(), event::EnableBracketedPaste)?;
+        let input = terminal_events()?;
         let mut app = Workbench::default();
         app.submit(manager, "status", vec![], "读取状态");
         let mut redraw = true;
         while app.running {
             let busy = app.job.is_some();
             app.poll(manager)?;
-            if closed.0.load(Ordering::Relaxed) {
-                app.quit();
-            }
-            if !app.running {
+            if !app.running || closed.0.load(Ordering::Relaxed) || disconnected() {
                 break;
             }
             if redraw || busy || app.job.is_some() {
                 terminal.draw(|frame| app.render(frame))?;
             }
             redraw = true;
-            match event::poll(Duration::from_millis(80)) {
-                Ok(true) => match event::read() {
-                    Ok(Event::Key(key)) if key.kind != KeyEventKind::Release => {
-                        app.key(manager, key)
-                    }
-                    Ok(Event::Paste(value)) => app.paste(&value),
-                    Ok(_) => {}
-                    Err(_) => {
-                        app.quit();
-                        while app.job.is_some() {
-                            app.poll(manager)?;
-                            std::thread::sleep(Duration::from_millis(20));
-                        }
-                        break;
-                    }
-                },
-                Ok(false) => redraw = false,
-                Err(_) => {
-                    app.quit();
-                    break;
-                }
+            match input.recv_timeout(Duration::from_millis(80)) {
+                Ok(Event::Key(key)) if key.kind != KeyEventKind::Release => app.key(manager, key),
+                Ok(Event::Paste(value)) if !app.too_small => app.paste(&value),
+                Ok(_) => {}
+                Err(mpsc::RecvTimeoutError::Timeout) => redraw = false,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
         }
         Ok(())
     })();
+    if disconnected() {
+        // Ratatui 0.29 Drop tries to restore the cursor and prints any error to
+        // the same dead PTY, which panics. The command exits immediately here.
+        std::mem::forget(terminal);
+        return result;
+    }
     let disabled = crossterm::execute!(std::io::stdout(), event::DisableBracketedPaste);
     ratatui::restore();
     result?;
@@ -1243,8 +873,73 @@ mod tests {
         ));
     }
     #[test]
+    fn node_grid_keeps_one_cursor_and_long_names_away_from_latency() {
+        let mut app = fixture();
+        app.message.clear();
+        let name = "🇭🇰 香港 - 非常长的节点名称 01".repeat(4);
+        let mut nodes = vec![name.clone()];
+        nodes.extend((2..=120).map(|n| format!("节点-{n}")));
+        app.state["subscriptions"][0]["nodes"] = json!(nodes);
+        app.delays.insert(name, json!(123));
+        for (w, h) in [
+            (30, 12),
+            (40, 15),
+            (80, 24),
+            (95, 17),
+            (96, 18),
+            (117, 20),
+            (118, 20),
+            (182, 38),
+            (240, 30),
+        ] {
+            let mut terminal =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+            for i in [1, 53, 120] {
+                app.indices[0] = i;
+                terminal.draw(|f| app.render(f)).unwrap();
+                let buffer = terminal.backend().buffer();
+                let mut selected = Vec::new();
+                for y in 0..h - 2 {
+                    let mut x = 0;
+                    let mut line = String::new();
+                    while x < w {
+                        let symbol = buffer[(x, y)].symbol();
+                        line.push_str(symbol);
+                        // Continuation cells of wide glyphs are not emitted by the terminal.
+                        x += unicode_width::UnicodeWidthStr::width(symbol).max(1) as u16;
+                    }
+                    if line.contains('>') {
+                        selected.push(line);
+                    }
+                }
+                assert_eq!(selected.len(), 1, "{w}x{h}");
+                let expected = if i == 1 {
+                    "123 ms".to_string()
+                } else {
+                    format!("节点-{i}")
+                };
+                assert!(selected[0].contains(&expected), "{w}x{h}: {selected:?}");
+            }
+        }
+    }
+    #[test]
     fn renders_wide_narrow_and_small_terminals_without_panics() {
-        for (width, height) in [(120, 30), (80, 24), (40, 24), (30, 18), (10, 5)] {
+        for (width, height) in [
+            (220, 50),
+            (182, 38),
+            (130, 20),
+            (120, 30),
+            (96, 18),
+            (95, 18),
+            (80, 24),
+            (56, 17),
+            (45, 15),
+            (40, 24),
+            (30, 12),
+            (29, 12),
+            (30, 11),
+            (10, 5),
+        ] {
             let backend = ratatui::backend::TestBackend::new(width, height);
             let mut terminal = ratatui::Terminal::new(backend).unwrap();
             let mut app = fixture();

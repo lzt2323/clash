@@ -3,7 +3,7 @@
 set -euo pipefail
 umask 077
 
-RELEASE_TAG=rust-v0.7.0
+RELEASE_TAG=rust-v0.8.0
 
 fail() { printf '错误：%s\n' "$*" >&2; exit 1; }
 usage() {
