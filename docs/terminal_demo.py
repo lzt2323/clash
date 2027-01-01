@@ -111,7 +111,9 @@ class Recording:
 def record(args):
     if sys.platform != 'linux':
         raise RuntimeError('Recording requires Linux and a real Mihomo core.')
-    os.environ['CLASH_RUST_BINARY'] = str(args.binary.resolve())
+    binary = str(args.binary.resolve())
+    version = json.loads(subprocess.check_output([binary, '--build-info'], timeout=5))['version']
+    os.environ['CLASH_RUST_BINARY'] = binary
     os.environ['MIHOMO_BINARY'] = str(args.core.resolve())
     sys.path.insert(0, str(ROOT / 'rust/tests'))
     from integration import Fixture, Harness
@@ -130,7 +132,9 @@ def record(args):
             app = Harness(Path(directory) / 'app')
             recording = None
             try:
-                app.env.update(HOME=str(home), SHELL='/bin/bash', TERM='xterm-256color', LC_ALL='C.UTF-8')
+                app.env.pop('NO_COLOR', None)
+                app.env.update(HOME=str(home), SHELL='/bin/bash', TERM='xterm-256color',
+                               COLORTERM='truecolor', LC_ALL='C.UTF-8')
                 shutil.copy2(args.binary, app.root / 'clash')
                 app.worker('add', ['日常订阅', f'http://127.0.0.1:{server.server_port}/demo'])
                 app.worker('ensure')
@@ -181,7 +185,7 @@ def record(args):
                 assert recording.process.returncode == 0
                 args.output.parent.mkdir(parents=True, exist_ok=True)
                 args.output.write_text(json.dumps({'columns': COLUMNS, 'rows': ROWS,
-                    'duration': duration, 'events': captured}, ensure_ascii=False))
+                    'version': version, 'duration': duration, 'events': captured}, ensure_ascii=False))
                 print('Captured real CLI, selected node, enabled shell proxy and verified status:', args.output)
             finally:
                 if recording:
@@ -235,7 +239,7 @@ def render(args):
         draw.rounded_rectangle((0, 0, width - 1, height - 1), radius=18, outline='#34444e', width=2)
         draw.text((padding, 20), '>_', font=latin, fill=ACCENT)
         draw.text((padding + 36, 17), 'Clash Linux', font=title_font, fill=FOREGROUND)
-        draw.text((width - padding - 58, 22), '0.5.0', font=latin, fill=MUTED)
+        draw.text((width - padding - 58, 22), capture.get('version', ''), font=latin, fill=MUTED)
         draw.line((padding, 54, width - padding, 54), fill='#34444e')
         for row in range(screen.lines):
             for column in range(screen.columns):
