@@ -35,7 +35,14 @@ GitHub 下载不畅时，可使用已有 HTTP(S) 代理，或在可访问 GitHub
 
 原生程序也支持 `./clash self-install --archive FILE --sha256 HASH`，从经过校验的发行包安装全部许可证与元数据。安装器只负责下载和引导，配置与生命周期逻辑仍由 Rust 执行。
 
-订阅下载（添加、编辑、更新）优先直连；下载失败后尝试当前终端 HTTP(S) 代理，并遵循 `NO_PROXY`。无需退出 TUI 或执行 `clash off`；不会修改终端代理变量或停止核心。核心与程序发行包下载仍遵循原有终端代理设置。
+## 订阅导入（本分支，尚未发布）
+
+在工作台按 `3`、`a`，输入简短名称，回车后粘贴一条订阅地址，再按回车确认。地址输入会隐藏。按 `Ctrl+U` 清空重填，按 `Esc` 取消。已安装的 0.6.0 发行包不包含本节改进。
+
+- 接受 HTTP(S) 地址，以及 `clash://install-config` 或 `clash-verge://install-config` 中经过 URL 编码的单个 `url` 参数。地址上限为 16,384 个字符。粘贴多行或超长内容会报错。
+- 用 `clash.meta/v1.19.29` 请求订阅，按内容识别 Clash YAML、旧式顶层 `Proxy:`、节点数组和 Mihomo 支持的节点链接列表，也处理单层标准或 URL 安全 Base64。下载体和转换结果分别限制在 10 MiB。只导入节点，保留本机规则和控制端口设置。
+- 优先直连。连接超时设为 6 秒，单次请求超时设为 30 秒。下载失败时如有对应的 `http_proxy` 或 `https_proxy`，且未命中 `NO_PROXY`，最多再尝试一次。HTTP 401、404、410、429 直接提示，不重试。不会修改终端代理变量。
+- 证书过期时请检查系统时间并联系服务商续签。若服务返回登录页或仅提供专用客户端格式，请在服务商处取得 Clash / Mihomo 订阅。更新失败会保留原订阅，批量更新可在更新状态中查看分项原因。
 
 ## 完整离线包
 
@@ -157,7 +164,13 @@ CLASH_RUST_BINARY="$PWD/target/release/clash" python3 -B tests/integration.py
 CLASH_RUST_BINARY="$PWD/target/release/clash" python3 -B tests/pty_test.py
 ```
 
-Linux 上设置 `MIHOMO_BINARY=/path/mihomo`，integration.py 会使用真实核心、本地订阅和本地代理测试流量、切换、恢复、取消及端口冲突；不会使用真实订阅。PTY 测试覆盖 14 项键盘、窄屏、隐藏输入、取消、终端恢复及设置页交互合约，执行真实 Rust 程序。
+Linux 上设置 `MIHOMO_BINARY=/path/mihomo`，integration.py 会使用真实核心、本地订阅和本地代理测试流量、切换、恢复、取消及端口冲突。17 项 PTY 测试运行真实 Rust 界面和模拟工作进程，覆盖键盘、窄屏、隐藏粘贴、部分更新、取消、终端恢复及设置页。自动测试无需真实订阅。
+
+对比两个同平台优化构建时，用同一个 Mihomo 和回环 HTTP 服务交替运行。每次新建目录，计时包括启动管理程序、下载、核心校验和写入配置。1 和 300 节点按指定次数运行，空列表各运行 3 次。该指标不衡量代理转发速度。
+
+```bash
+MIHOMO_BINARY=/path/mihomo python3 -B tests/benchmark_import.py /path/old/clash /path/new/clash 50
+```
 
 Python 仅为开发测试 / 打包工具，不进入发行包。测试包含 PATH 为空时运行状态、环境变量和真实核心的检查。
 
@@ -169,6 +182,6 @@ python3 package.py --binary target/release/clash --target x86_64-unknown-linux-g
 
 ## 源码职责
 
-`manager.rs` 负责订阅与配置事务；`lifecycle.rs` 管理核心进程；`maintenance.rs` 处理定时更新；`backup.rs` 保存与恢复配置；`distribution.rs` 处理安装和升级。`ui.rs` 与 `plain.rs` 分别提供 TUI 和文本菜单；`output.rs` 统一显示文本及敏感信息过滤，CLI 和后台任务无需依赖 TUI 模块。
+`subscription.rs` 处理地址、下载和订阅格式，`manager.rs` 调用独立 Mihomo 校验节点并管理配置事务。`lifecycle.rs` 管理核心进程，`maintenance.rs` 处理定时更新，`backup.rs` 保存与恢复配置，`distribution.rs` 处理安装和升级。`ui.rs` 与 `plain.rs` 分别提供 TUI 和文本菜单，`output.rs` 统一输入检查、显示文本及敏感信息过滤。
 
 `target/` 和 `dist/` 均为可重新生成的构建产物。实际安装中的 `conf/`、`runtime/mvp/` 和 `bin/mihomo` 是配置、订阅、备份与核心文件，不属于旧源码清理范围。

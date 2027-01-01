@@ -32,46 +32,53 @@ fn read(prompt: &str) -> Result<String> {
     Ok(line.trim().into())
 }
 fn secret() -> Result<String> {
-    say("请输入订阅地址（输入内容隐藏）");
-    print!("> ");
-    io::stdout().flush()?;
     crossterm::terminal::enable_raw_mode()?;
     let result = (|| -> Result<String> {
+        crossterm::execute!(io::stdout(), event::EnableBracketedPaste)?;
+        print!("请输入订阅地址（输入内容隐藏）\r\n> ");
+        io::stdout().flush()?;
         let mut value = String::new();
+        let mut error = None;
         loop {
-            if let Event::Key(key) = event::read()? {
-                match key.code {
-                    KeyCode::Enter => return Ok(value.trim().into()),
-                    KeyCode::Char('j' | 'm') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        return Ok(value.trim().into());
+            let input = match event::read()? {
+                Event::Paste(text) => text.trim().to_owned(),
+                Event::Key(key) => {
+                    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+                    match key.code {
+                        KeyCode::Enter => break,
+                        KeyCode::Char('j' | 'm') if ctrl => break,
+                        KeyCode::Esc => return Err(Cancelled.into()),
+                        KeyCode::Char('c') if ctrl => return Err(Cancelled.into()),
+                        KeyCode::Char('d') if ctrl => return Err(EndOfInput.into()),
+                        KeyCode::Char('u') if ctrl => {
+                            value.clear();
+                            error = None;
+                            continue;
+                        }
+                        KeyCode::Backspace => {
+                            value.pop();
+                            continue;
+                        }
+                        KeyCode::Char(c) if !ctrl && !c.is_control() => c.to_string(),
+                        _ => continue,
                     }
-                    KeyCode::Esc => return Err(Cancelled.into()),
-                    KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        return Err(Cancelled.into())
-                    }
-                    KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        return Err(EndOfInput.into())
-                    }
-                    KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        value.clear()
-                    }
-                    KeyCode::Backspace => {
-                        value.pop();
-                    }
-                    KeyCode::Char(c)
-                        if !c.is_control()
-                            && !key.modifiers.contains(KeyModifiers::CONTROL)
-                            && value.chars().count() < 4096 =>
-                    {
-                        value.push(c)
-                    }
-                    _ => {}
                 }
+                _ => continue,
+            };
+            // Consume through Enter so a rejected paste never reaches the next prompt.
+            if error.is_none() {
+                error = crate::output::append_input(&mut value, &input, crate::MAX_INPUT).err();
             }
         }
+        match error {
+            Some(err) => Err(err),
+            None => Ok(value.trim().into()),
+        }
     })();
+    let disabled = crossterm::execute!(io::stdout(), event::DisableBracketedPaste);
     crossterm::terminal::disable_raw_mode()?;
     println!();
+    disabled?;
     result
 }
 fn execute(manager: &Manager, action: &str, args: Vec<Value>) -> Result<Value> {

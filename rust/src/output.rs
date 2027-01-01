@@ -12,8 +12,24 @@ pub const MODES: [(&str, &str, &str); 3] = [
     ("direct", "直连", "接入核心的流量直接访问。"),
 ];
 static ANSI: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]").unwrap());
-static URLS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)https?://[^\s<>"']+"#).unwrap());
+static URLS: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?i)(?:https?|clash(?:-verge)?)://[^\s<>"']+"#).unwrap());
 static CONTROLS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\p{C}").unwrap());
+
+pub fn contains_url(value: &str) -> bool {
+    URLS.is_match(value)
+}
+
+pub fn append_input(value: &mut String, text: &str, limit: usize) -> Result<()> {
+    if text.chars().any(char::is_control) {
+        anyhow::bail!("请一次粘贴一行。")
+    }
+    if value.chars().count() + text.chars().count() > limit {
+        anyhow::bail!("输入过长，最多 {limit} 字符。")
+    }
+    value.push_str(text);
+    Ok(())
+}
 
 pub fn clean(value: &str) -> String {
     CONTROLS
@@ -96,11 +112,27 @@ pub fn safe_error(error: &anyhow::Error) -> String {
 mod tests {
     use super::*;
     #[test]
+    fn invalid_paste_leaves_original_input_intact() {
+        let mut value = "订".to_owned();
+        for rejected in ["a\nb", "1234"] {
+            assert!(append_input(&mut value, rejected, 4).is_err());
+            assert_eq!(value, "订");
+        }
+        append_input(&mut value, "阅12", 4).unwrap();
+        assert_eq!(value, "订阅12");
+    }
+
+    #[test]
     fn url_and_terminal_controls_are_redacted() {
         assert_eq!(
             clean("\x1b[31mhello https://host/?token=PRIVATE\x1b[0m\u{202e}"),
             "hello [地址已隐藏]"
         );
+        for scheme in ["clash", "clash-verge"] {
+            let link = format!("{scheme}://install-config?url=https%3A%2F%2Fexample.org%2FPRIVATE");
+            assert!(contains_url(&link));
+            assert_eq!(clean(&link), "[地址已隐藏]");
+        }
         assert!(clip("香港Tokyo", 5).width() <= 5);
     }
     #[test]

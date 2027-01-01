@@ -4,24 +4,36 @@ use url::Url;
 
 /// External downloads follow shell HTTP(S) proxies; controller traffic never does.
 pub fn external_agent(url: &Url, timeout: Duration) -> Result<ureq::Agent> {
-    let mut builder = ureq::AgentBuilder::new()
+    Ok(download_agent(url, shell_proxy(url)?)
         .timeout(timeout)
+        .build())
+}
+
+pub fn download_agent(url: &Url, proxy: Option<ureq::Proxy>) -> ureq::AgentBuilder {
+    let builder = ureq::AgentBuilder::new()
+        .https_only(url.scheme() == "https")
         .try_proxy_from_env(false);
+    match proxy {
+        Some(proxy) => builder.proxy(proxy),
+        None => builder,
+    }
+}
+
+pub fn shell_proxy(url: &Url) -> Result<Option<ureq::Proxy>> {
     let bypass = std::env::var("no_proxy")
         .or_else(|_| std::env::var("NO_PROXY"))
         .unwrap_or_default();
-    if !bypasses(url, &bypass) {
-        let key = format!("{}_proxy", url.scheme());
-        let proxy = std::env::var(&key)
-            .or_else(|_| std::env::var(key.to_uppercase()))
-            .unwrap_or_default();
-        if !proxy.is_empty() {
-            builder = builder.proxy(
-                ureq::Proxy::new(proxy).context("当前终端代理地址无效，请检查代理环境变量。")?,
-            );
-        }
+    if bypasses(url, &bypass) {
+        return Ok(None);
     }
-    Ok(builder.build())
+    let key = format!("{}_proxy", url.scheme());
+    std::env::var(&key)
+        .or_else(|_| std::env::var(key.to_uppercase()))
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(ureq::Proxy::new)
+        .transpose()
+        .context("当前终端代理地址无效，请检查代理环境变量。")
 }
 
 fn bypasses(url: &Url, list: &str) -> bool {

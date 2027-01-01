@@ -1,5 +1,7 @@
 use crate::lifecycle::{ChildGuard, Core};
 use crate::storage::{atomic, digest, private_dir, random_hex, remove_file, Cancellation, Lock};
+use crate::subscription::{fetch, subscription_url};
+use crate::LIMIT;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -7,13 +9,12 @@ use std::collections::HashSet;
 use std::fs;
 use std::io::Read;
 use std::net::TcpListener;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 use url::Url;
-
-pub const LIMIT: usize = 10 * 1024 * 1024;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Subscription {
@@ -24,6 +25,33 @@ pub struct Subscription {
     pub nodes: Vec<String>,
     pub selected: String,
     pub updated: String,
+}
+
+impl Subscription {
+    pub fn read_cache(&self, root: &Path) -> Result<Vec<u8>> {
+        let base = fs::canonicalize(root.join("conf")).context("未找到配置目录。")?;
+        let path = base.join(&self.cache);
+        if Path::new(&self.cache).is_absolute()
+            || !valid_id(&self.id)
+            || path.parent() != Some(&base.join("mvp-providers").join(&self.id))
+            || path.extension().is_none_or(|ext| ext != "yaml")
+            || fs::canonicalize(&path).ok().as_ref() != Some(&path)
+            || !path
+                .metadata()
+                .is_ok_and(|m| m.is_file() && m.len() <= LIMIT as u64)
+        {
+            bail!("订阅缓存路径无效，请更新订阅或恢复备份。")
+        }
+        let data = fs::read(&path).context("无法读取订阅缓存，请更新订阅。")?;
+        if path.file_stem().and_then(|s| s.to_str()) != Some(&digest(&data)) {
+            bail!("订阅缓存损坏，请更新订阅或恢复备份。")
+        }
+        Ok(data)
+    }
+}
+
+fn valid_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 128 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -74,21 +102,6 @@ fn agent(timeout: Duration) -> ureq::Agent {
         .timeout(timeout)
         .try_proxy_from_env(false)
         .build()
-}
-
-pub fn subscription_url(value: &str) -> Result<Url> {
-    if value.chars().any(|c| c <= ' ' || c == '\x7f') {
-        bail!("订阅链接不能包含空格或控制字符。")
-    }
-    let url = Url::parse(value).map_err(|_| anyhow::anyhow!("订阅链接格式有误，请重新粘贴。"))?;
-    if !matches!(url.scheme(), "http" | "https")
-        || url.host_str().is_none()
-        || !url.username().is_empty()
-        || url.password().is_some()
-    {
-        bail!("请输入 http:// 或 https:// 订阅链接。")
-    }
-    Ok(url)
 }
 
 impl Manager {
@@ -170,7 +183,7 @@ impl Manager {
         path: &str,
         method: &str,
         data: Option<Value>,
-    ) -> Result<Value> {
+    ) -> Result<Vec<u8>> {
         let request = self
             .client
             .request(method, &format!("{}{path}", base.trim_end_matches('/')))
@@ -195,10 +208,7 @@ impl Manager {
         if body.len() > LIMIT {
             bail!("控制接口返回内容过大。")
         }
-        if body.is_empty() {
-            return Ok(json!({}));
-        }
-        serde_json::from_slice(&body).context("控制接口返回格式异常。")
+        Ok(body)
     }
     pub fn api(
         &self,
@@ -207,61 +217,48 @@ impl Manager {
         method: &str,
         data: Option<Value>,
     ) -> Result<Value> {
-        self.api_at(self.api_url.as_str(), &state.secret, path, method, data)
+        let body = self.api_at(self.api_url.as_str(), &state.secret, path, method, data)?;
+        if body.is_empty() {
+            return Ok(json!({}));
+        }
+        serde_json::from_slice(&body).context("控制接口返回格式异常。")
     }
     pub fn healthy(&self, state: &State) -> bool {
         self.core.running() && self.api(state, "/version", "GET", None).is_ok()
     }
-    fn fetch(&self, url: &str) -> Result<Vec<u8>> {
-        let parsed = subscription_url(url)?;
-        let direct = ureq::AgentBuilder::new()
-            .timeout(Duration::from_secs(30))
-            .try_proxy_from_env(false)
-            .build();
-        match self.fetch_with_agent(url, &direct) {
-            Ok(body) => Ok(body),
-            Err(_) => {
-                self.cancel.checkpoint()?;
-                let proxy = crate::http::external_agent(&parsed, Duration::from_secs(30))?;
-                self.fetch_with_agent(url, &proxy)
+    fn provider_names(body: &[u8]) -> Result<Vec<String>> {
+        // Ignore per-node metadata and latency history, even for large providers.
+        #[derive(Deserialize)]
+        struct Provider {
+            proxies: Vec<Node>,
+        }
+        #[derive(Deserialize)]
+        struct Node {
+            name: String,
+        }
+        let Provider { proxies } =
+            serde_json::from_slice(body).context("校验核心未返回有效节点列表。")?;
+        let mut seen = HashSet::with_capacity(proxies.len());
+        for proxy in &proxies {
+            let name = proxy.name.as_str();
+            if name.trim().is_empty()
+                || !seen.insert(name)
+                || matches!(
+                    name,
+                    "AUTO" | "PROXY" | "GLOBAL" | "DIRECT" | "REJECT" | "CHECK"
+                )
+            {
+                bail!("节点名称为空、重复或使用保留名称（AUTO / PROXY 等），请更换订阅格式。")
             }
         }
-    }
-    fn fetch_with_agent(&self, url: &str, agent: &ureq::Agent) -> Result<Vec<u8>> {
-        self.cancel.checkpoint()?;
-        let response = agent
-            .get(url)
-            .set("User-Agent", "clash-linux-mvp/1.0")
-            .call()
-            .map_err(|_| anyhow::anyhow!("订阅下载失败，请检查链接和网络；原订阅未修改。"))?;
-        subscription_url(response.get_url())?;
-        let mut body = Vec::new();
-        let mut reader = response.into_reader().take((LIMIT + 1) as u64);
-        let deadline = Instant::now() + Duration::from_secs(30);
-        loop {
-            self.cancel.checkpoint()?;
-            if Instant::now() >= deadline {
-                bail!("订阅下载超时，原订阅未修改。")
-            }
-            let mut buffer = [0; 65536];
-            let read = reader.read(&mut buffer);
-            // A signal may interrupt a blocking socket read before the next loop.
-            self.cancel.checkpoint()?;
-            let size = read.map_err(|_| anyhow::anyhow!("订阅下载失败；原订阅未修改。"))?;
-            if size == 0 {
-                break;
-            }
-            body.extend_from_slice(&buffer[..size]);
-        }
-        self.cancel.checkpoint()?;
-        if body.is_empty() || body.len() > LIMIT {
-            bail!("订阅为空或超过 10 MB，请检查链接。")
-        }
-        Ok(body)
+        Ok(proxies.into_iter().map(|node| node.name).collect())
     }
     fn validate_provider(&self, body: &[u8]) -> Result<Vec<String>> {
-        let base = tempfile::tempdir()?;
-        atomic(&base.path().join("nodes.yaml"), body)?;
+        // Scratch files are private and disposable. Only committed state needs fsync.
+        let base = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()?;
+        fs::write(base.path().join("nodes.yaml"), body)?;
         let listener = TcpListener::bind(("127.0.0.1", 0))?;
         let port = listener.local_addr()?.port();
         drop(listener);
@@ -271,7 +268,7 @@ impl Manager {
             "proxy-providers":{"subscription":{"type":"file","path":"./nodes.yaml","health-check":{"enable":false}}},
             "proxy-groups":[{"name":"CHECK","type":"select","use":["subscription"]}],"rules":["MATCH,CHECK"]});
         let path = base.path().join("config.yaml");
-        atomic(&path, serde_json::to_vec(&config)?)?;
+        fs::write(&path, serde_json::to_vec(&config)?)?;
         let mut child = ChildGuard(
             Command::new(self.core.require_binary()?)
                 .arg("-d")
@@ -284,53 +281,36 @@ impl Manager {
                 .spawn()
                 .context("无法启动订阅校验核心，请检查安装。")?,
         );
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while child.0.try_wait()?.is_none() && Instant::now() < deadline {
+        let base_url = format!("http://127.0.0.1:{port}");
+        let provider = "/providers/proxies/subscription";
+        let started = Instant::now();
+        let mut empty_since = None;
+        let mut refreshed = false;
+        while child.0.try_wait()?.is_none() && started.elapsed() < Duration::from_secs(10) {
             self.cancel.checkpoint()?;
-            if let Ok(payload) = self.api_at(
-                &format!("http://127.0.0.1:{port}"),
-                &secret,
-                "/providers/proxies/subscription",
-                "GET",
-                None,
-            ) {
-                if let Some(proxies) = payload["proxies"].as_array() {
-                    let names: Vec<String> = proxies
-                        .iter()
-                        .filter_map(|p| p["name"].as_str().map(str::to_owned))
-                        .collect();
-                    if !names.is_empty() {
-                        if names.len() != names.iter().collect::<HashSet<_>>().len()
-                            || names.iter().any(|n| {
-                                ["AUTO", "PROXY", "GLOBAL", "DIRECT", "REJECT", "CHECK"]
-                                    .contains(&n.as_str())
-                            })
-                        {
-                            bail!("节点名称重复或使用保留名称（AUTO / PROXY 等），请更换订阅格式。")
-                        }
-                        return Ok(names);
-                    }
-                }
+            let early = started.elapsed() < Duration::from_millis(250);
+            thread::sleep(Duration::from_millis(if early { 10 } else { 100 }));
+            let Ok(body) = self.api_at(&base_url, &secret, provider, "GET", None) else {
+                continue;
+            };
+            let names = Self::provider_names(&body)?;
+            if !names.is_empty() {
+                return Ok(names);
             }
-            thread::sleep(Duration::from_millis(100));
+            // The API opens before parsing finishes. Avoid a second parse on the
+            // normal startup path, then request at most one synchronous refresh.
+            let since = empty_since.get_or_insert_with(Instant::now);
+            if !refreshed && since.elapsed() >= Duration::from_millis(100) {
+                self.api_at(&base_url, &secret, provider, "PUT", None)
+                    .context("未解析到可用节点，请使用 Clash YAML 或节点链接列表。")?;
+                refreshed = true;
+            }
         }
-        bail!("订阅没有可用节点，或格式不受支持。需要 Clash/Mihomo YAML 格式。")
+        bail!("订阅校验核心未就绪，请检查核心和系统资源。")
     }
     fn config_text(&self, state: &State) -> Result<Vec<u8>> {
         let item = self.item(state, None)?;
-        let relative = Path::new(&item.cache);
-        if relative.is_absolute()
-            || relative
-                .components()
-                .any(|c| matches!(c, std::path::Component::ParentDir))
-        {
-            bail!("订阅缓存路径无效，请恢复备份。")
-        }
-        let cache = self.root.join("conf").join(relative);
-        let body = fs::read(&cache).context("订阅缓存缺失或损坏，请在订阅菜单中更新此订阅。")?;
-        if cache.file_stem().and_then(|s| s.to_str()) != Some(&digest(&body)) {
-            bail!("订阅缓存缺失或损坏，请在订阅菜单中更新此订阅。")
-        }
+        item.read_cache(&self.root)?;
         Ok(serde_json::to_vec_pretty(&json!({
             "port":self.http_url.port(),"socks-port":self.socks_url.port(),"allow-lan":false,"bind-address":"127.0.0.1",
             "mode":state.mode,"log-level":"warning","ipv6":true,
@@ -412,7 +392,14 @@ impl Manager {
         }
         remove_file(&self.journal())
     }
+    pub(crate) fn check_config_owner(&self, old: &State) -> Result<()> {
+        if old.active_id.is_none() && self.config_path().try_exists()? {
+            bail!("检测到旧配置。请先备份并移走 conf/config.yaml，再使用新订阅菜单。")
+        }
+        Ok(())
+    }
     pub(crate) fn apply(&self, old: &State, new: &State) -> Result<()> {
+        self.check_config_owner(old)?;
         let candidate = self.root.join("conf/.mvp-candidate.yaml");
         let empty = new.active_id.is_none();
         if !empty {
@@ -480,13 +467,17 @@ impl Manager {
         id: Option<&str>,
     ) -> Result<Subscription> {
         let name = name.trim();
-        let url = url.trim();
+        let url = subscription_url(url)?;
         if name.is_empty() || name.chars().count() > 60 || name.chars().any(char::is_control) {
             bail!("名称需要 1–60 个字符，不能包含控制字符。")
         }
+        // Older versions allowed URL names. Editing an address cannot rename them.
+        if id.is_none() && crate::output::contains_url(name) {
+            bail!("名称不能包含订阅地址，请输入简短的名称。")
+        }
         for item in &state.subscriptions {
             if Some(item.id.as_str()) != id {
-                if item.url == url {
+                if item.url == url.as_str() {
                     bail!("这个订阅链接已经保存。")
                 }
                 if item.name == name {
@@ -494,14 +485,14 @@ impl Manager {
                 }
             }
         }
-        let body = self.fetch(url)?;
+        let body = fetch(&url, &self.cancel)?;
         let nodes = self.validate_provider(&body)?;
         self.cancel.checkpoint()?;
         let id = match id {
             Some(id) => id.to_owned(),
             None => random_hex(16)?,
         };
-        if id.len() > 128 || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        if !valid_id(&id) {
             bail!("订阅标识无效。")
         }
         let relative = format!("mvp-providers/{id}/{}.yaml", digest(&body));
@@ -526,11 +517,21 @@ impl Manager {
         if ports.iter().collect::<HashSet<_>>().len() != ports.len() {
             bail!("HTTP、SOCKS 和控制接口必须使用不同端口。")
         }
-        let mut listeners = Vec::new();
+        // On Linux /proc/<pid>/exe can disappear just before the last listener closes.
+        let deadline = Instant::now() + Duration::from_millis(500);
         for port in ports {
-            listeners.push(TcpListener::bind(("127.0.0.1", port)).map_err(|_| {
-                anyhow::anyhow!("端口 {port} 已被占用，请先停止占用该端口的程序。")
-            })?);
+            loop {
+                match TcpListener::bind(("127.0.0.1", port)) {
+                    Ok(_) => break,
+                    Err(e) if e.kind() != std::io::ErrorKind::AddrInUse => {
+                        return Err(e).context(format!("无法监听本地端口 {port}。"));
+                    }
+                    Err(_) if Instant::now() >= deadline => {
+                        bail!("端口 {port} 已被占用，请先停止占用该端口的程序。")
+                    }
+                    Err(_) => thread::sleep(Duration::from_millis(25)),
+                }
+            }
         }
         Ok(())
     }
@@ -577,10 +578,10 @@ impl Manager {
         } else {
             "部分设置或其他代理"
         };
-        let subscriptions: Vec<Value> = state.subscriptions.iter().map(|s| json!({"id":s.id,"name":s.name,"nodes":s.nodes,"selected":s.selected,"updated":s.updated})).collect();
+        let subscriptions: Vec<Value> = state.subscriptions.iter().map(|s| json!({"id":s.id,"name":crate::output::clean(&s.name),"nodes":s.nodes,"selected":s.selected,"updated":s.updated})).collect();
         Ok(
             json!({"running":running,"core_state":core_state,"active":state.active_id,
-            "name":active.map(|s|s.name.as_str()).unwrap_or("未添加"),"mode":state.mode,
+            "name":crate::output::clean(active.map(|s|s.name.as_str()).unwrap_or("未添加")),"mode":state.mode,
             "node":active.map(|s|s.selected.as_str()).unwrap_or("AUTO"),"shell_proxy":shell,"subscriptions":subscriptions,
             "maintenance":crate::maintenance::status(self)?}),
         )
@@ -747,9 +748,7 @@ impl Manager {
         let mut new = old.clone();
         let message = match action {
             "add" => {
-                if old.subscriptions.is_empty() && self.config_path().exists() {
-                    bail!("检测到旧配置。请先备份并移走 conf/config.yaml，再使用新订阅菜单。")
-                }
+                self.check_config_owner(&old)?;
                 let item = self.prepare(&new, arg(0), arg(1), None)?;
                 if new.active_id.is_none() {
                     new.active_id = Some(item.id.clone());
@@ -835,8 +834,7 @@ impl Manager {
         };
         let affects_active = match action {
             "add" => old.active_id.is_none(),
-            "update" | "edit" => old.active_id.as_deref() == Some(arg(0)),
-            "remove" => old.active_id.as_deref() == Some(arg(0)),
+            "update" | "edit" | "remove" => old.active_id.as_deref() == Some(arg(0)),
             _ => true,
         };
         if affects_active {
@@ -844,6 +842,24 @@ impl Manager {
         } else {
             self.cancel.checkpoint()?;
             self.save(&new)?;
+        }
+        // A failed transaction or a backup can still need the old bytes. Only retire
+        // the exact previous file after the new state has been committed.
+        if matches!(action, "remove" | "edit" | "update") {
+            let previous = self.item(&old, Some(arg(0)))?;
+            if !new
+                .subscriptions
+                .iter()
+                .any(|s| Path::new(&s.cache) == Path::new(&previous.cache))
+                && previous
+                    .read_cache(&self.root)
+                    .and_then(|_| remove_file(&self.root.join("conf").join(&previous.cache)))
+                    .is_err()
+            {
+                return Ok(json!(format!(
+                    "{message} 旧缓存未清理，请检查文件权限或路径。"
+                )));
+            }
         }
         Ok(json!(message))
     }
@@ -870,10 +886,10 @@ pub fn validate_request(action: &str, args: &[Value]) -> Result<()> {
         }) {
             bail!("无效的节点列表。")
         }
-    } else if !args
-        .iter()
-        .all(|v| v.as_str().is_some_and(|s| s.chars().count() <= 16384))
-    {
+    } else if !args.iter().all(|v| {
+        v.as_str()
+            .is_some_and(|s| s.chars().count() <= crate::MAX_INPUT)
+    }) {
         bail!("无效的操作参数。")
     }
     Ok(())
@@ -901,6 +917,20 @@ fn timestamp() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn provider_reads_only_ordered_unique_names() {
+        let response = br#"{"proxies":[{"name":"B","history":[{"delay":2}]},{"name":"A"}]}"#;
+        assert_eq!(Manager::provider_names(response).unwrap(), ["B", "A"]);
+        for bad in [
+            r#"{"proxies":[{}]}"#,
+            r#"{"proxies":[{"name":"A"},{"name":"A"}]}"#,
+            r#"{"proxies":[{"name":" "}]}"#,
+            r#"{"proxies":[{"name":"AUTO"}]}"#,
+        ] {
+            assert!(Manager::provider_names(bad.as_bytes()).is_err());
+        }
+    }
+
     #[test]
     fn rejects_remote_controller_and_malformed_subscription_urls() {
         for url in [

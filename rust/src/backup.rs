@@ -1,5 +1,5 @@
 use crate::manager::{Manager, State};
-use crate::storage::{atomic, digest, private_dir, random_hex};
+use crate::storage::{atomic, private_dir, random_hex};
 use anyhow::{bail, Context, Result};
 use flate2::{read::GzDecoder, write::GzEncoder, Compression};
 use serde_json::{json, Value};
@@ -20,26 +20,6 @@ fn valid_name(name: &str) -> bool {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.'))
 }
-fn cache(root: &Path, relative: &str) -> Result<PathBuf> {
-    let path = Path::new(relative);
-    if path.is_absolute()
-        || path
-            .components()
-            .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir))
-    {
-        bail!("订阅缓存路径无效，备份未修改。")
-    }
-    let base = fs::canonicalize(root.join("conf"))?;
-    let path = fs::canonicalize(base.join(path)).context("订阅缓存缺失，无法备份或恢复。")?;
-    if !path.starts_with(base.join("mvp-providers")) || !path.is_file() {
-        bail!("订阅缓存路径越界。")
-    }
-    let data = fs::read(&path)?;
-    if path.file_stem().and_then(|s| s.to_str()) != Some(&digest(&data)) {
-        bail!("订阅缓存损坏，无法备份或恢复。")
-    }
-    Ok(path)
-}
 pub fn list(manager: &Manager) -> Result<Vec<String>> {
     let path = directory(manager);
     if !path.exists() {
@@ -58,6 +38,11 @@ pub fn list(manager: &Manager) -> Result<Vec<String>> {
     Ok(names)
 }
 pub fn create(manager: &Manager) -> Result<String> {
+    let name = snapshot(manager)?;
+    prune(manager)?;
+    Ok(name)
+}
+fn snapshot(manager: &Manager) -> Result<String> {
     let state = manager.load()?;
     let mut files = vec![(
         "runtime/mvp/state.json".to_owned(),
@@ -67,7 +52,7 @@ pub fn create(manager: &Manager) -> Result<String> {
     for item in &state.subscriptions {
         let name = format!("conf/{}", item.cache.trim_start_matches("./"));
         if seen.insert(name.clone()) {
-            files.push((name, fs::read(cache(&manager.root, &item.cache)?)?));
+            files.push((name, item.read_cache(&manager.root)?));
         }
     }
     if manager.config_path().is_file() {
@@ -92,16 +77,21 @@ pub fn create(manager: &Manager) -> Result<String> {
     let name = format!("backup-{timestamp:020}-{}.tar.gz", random_hex(4)?);
     private_dir(&directory(manager))?;
     atomic(&directory(manager).join(&name), data)?;
+    Ok(name)
+}
+fn prune(manager: &Manager) -> Result<()> {
     let keep = crate::maintenance::settings(manager)?.backup_keep;
     for old in list(manager)?.into_iter().skip(keep) {
         fs::remove_file(directory(manager).join(old))?;
     }
-    Ok(name)
+    Ok(())
 }
 pub fn restore(manager: &Manager, name: &str) -> Result<Value> {
     if !valid_name(name) {
         bail!("备份名称无效，请使用备份列表中的名称。")
     }
+    let old = manager.load()?;
+    manager.check_config_owner(&old)?;
     let path = directory(manager).join(name);
     let meta = path.symlink_metadata().context("备份不存在。")?;
     if !meta.file_type().is_file() || meta.len() > MAX_SIZE {
@@ -141,18 +131,21 @@ pub fn restore(manager: &Manager, name: &str) -> Result<Value> {
     let new: State = Manager::new(stage.path().into())?.load()?;
     let mut providers = Vec::new();
     for item in &new.subscriptions {
-        providers.push((
-            item.cache.clone(),
-            fs::read(cache(stage.path(), &item.cache)?)?,
-        ));
+        providers.push((item.cache.clone(), item.read_cache(stage.path())?));
     }
     manager.cancel.checkpoint()?;
-    // Always retain a private snapshot before replacing the current settings.
-    let before = create(manager)?;
+    // With retention set to one, pruning before commit could delete the source
+    // even if Mihomo later rejects the candidate. Keep both on failure.
+    let before = snapshot(manager)?;
     for (relative, data) in providers {
         atomic(&manager.root.join("conf").join(relative), data)?;
     }
-    manager.apply(&manager.load()?, &new)?;
+    manager.apply(&old, &new)?;
+    if prune(manager).is_err() {
+        return Ok(json!(format!(
+            "配置已恢复。旧备份清理失败，请检查备份目录。恢复前的备份：{before}"
+        )));
+    }
     Ok(json!(format!("配置已恢复。恢复前的备份：{before}")))
 }
 

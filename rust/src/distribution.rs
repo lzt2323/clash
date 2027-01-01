@@ -2,6 +2,7 @@ use crate::lifecycle::command_output;
 use crate::manager::Manager;
 use crate::shell;
 use crate::storage::{atomic, digest, private_dir, remove_file, sibling, Lock};
+use crate::CORE_VERSION;
 use anyhow::{bail, Context, Result};
 use flate2::read::GzDecoder;
 use serde::{Deserialize, Serialize};
@@ -14,7 +15,6 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-const CORE_VERSION: &str = "v1.19.29";
 const MARKER: &str = ".clash-rust-install.json";
 const DATA_MARKER: &str = ".clash-rust-data.json";
 const MAX_ARCHIVE: u64 = 128 * 1024 * 1024;

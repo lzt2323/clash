@@ -86,6 +86,7 @@ name = "clash-linux"
 version = "0.6.0"
 dependencies = [
  "anyhow",
+ "base64",
  "crossterm",
  "flate2",
  "libc",
