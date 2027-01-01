@@ -3,6 +3,7 @@
 Python is test tooling only. Production is also exercised with PATH empty.
 CLASH_RUST_BINARY=/absolute/clash MIHOMO_BINARY=/absolute/mihomo python3 tests/integration.py
 """
+import base64
 import errno
 import hashlib
 import fcntl
@@ -69,7 +70,10 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                 pass
             return
         body = self.body_for(self.path)
+        if self.path == '/negotiated' and not self.headers.get('User-Agent', '').startswith('clash.meta/'):
+            body = b'<html>select a client</html>'
         self.send_response(200)
+        self.send_header('Content-Type', 'text/html; charset=UTF-8')
         self.send_header('Content-Length', str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -147,12 +151,12 @@ class WorkerContract(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.h = Harness(Path(self.temp.name) / 'app')
 
-    def subscription_server(self, body=b''):
+    def subscription_server(self, body=b'', status=200):
         requests = []
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
                 requests.append(self.path)
-                self.send_response(200)
+                self.send_response(status)
                 self.send_header('Content-Length', str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
@@ -186,6 +190,57 @@ class WorkerContract(unittest.TestCase):
         self.h.env.update(http_proxy=proxy, HTTP_PROXY=proxy, no_proxy='', NO_PROXY='')
         self.h.worker('add', ['Fallback', 'http://127.0.0.1:1/subscription'], ok=False)
         self.assertEqual(requests, ['http://127.0.0.1:1/subscription'])
+
+    def test_no_duplicate_requests_and_redacted_http_errors(self):
+        proxy, hits = self.subscription_server()
+        direct, requests = self.subscription_server(b'server-secret', 429)
+        self.h.env.update(http_proxy=proxy, no_proxy='')
+        payload = self.h.worker('add', ['Test', direct + '/sub?token=PRIVATE'], ok=False)
+        self.assertEqual(requests, ['/sub?token=PRIVATE'])
+        self.assertIn('429', payload['error'])
+        self.assertNotIn('PRIVATE', str(payload))
+        self.assertNotIn('server-secret', str(payload))
+        self.assertEqual(hits, [])
+
+    def test_no_proxy_and_missing_proxy_do_not_repeat_direct_errors(self):
+        direct, requests = self.subscription_server(status=503)
+        for env in [{}, dict(http_proxy='http://127.0.0.1:1', no_proxy='127.0.0.1')]:
+            payload = self.h.worker('add', ['Test', direct], ok=False, env=dict(self.h.env, **env))
+            self.assertIn('503', payload['error'])
+        self.assertEqual(requests, ['/', '/'])
+
+    def test_both_download_errors_are_visible_without_tokens(self):
+        direct, _ = self.subscription_server(status=502)
+        proxy, _ = self.subscription_server(status=403)
+        self.h.env.update(http_proxy=proxy, no_proxy='')
+        payload = self.h.worker('add', ['Test', direct + '/PRIVATE'], ok=False)
+        for code in ['502', '403']:
+            self.assertIn(code, payload['error'])
+        self.assertNotIn('PRIVATE', str(payload))
+
+    def test_invalid_proxy_preserves_direct_error_without_tokens(self):
+        direct, _ = self.subscription_server(status=502)
+        self.h.env.update(http_proxy='invalid://PRIVATE', no_proxy='')
+        payload = self.h.worker('add', ['Test', direct + '/PRIVATE'], ok=False)
+        self.assertIn('502', payload['error'])
+        self.assertIn('代理地址无效', payload['error'])
+        self.assertNotIn('PRIVATE', str(payload))
+
+    def test_rejects_webpage_before_core_validation(self):
+        url, _ = self.subscription_server(b'<html>SECRET</html>')
+        error = self.h.worker('add', ['Web', url], ok=False)['error']
+        self.assertIn('网页', error)
+        self.assertNotIn('SECRET', error)
+
+    def test_legacy_config_survives_mode_and_add(self):
+        path = self.h.root / 'conf/config.yaml'
+        path.parent.mkdir()
+        path.write_bytes(b'legacy: configuration')
+        for action, args in [('set_mode', ['direct']), ('add', ['Test', 'https://example.invalid/'])]:
+            result = self.h.worker(action, args, ok=False)
+            self.assertIn('旧配置', result['error'])
+            self.assertEqual(path.read_bytes(), b'legacy: configuration')
+            self.assertFalse((self.h.root / 'runtime/mvp/state.json').exists())
 
     def test_rejects_invalid_actions_arguments_and_oversized_requests(self):
         for action, args in [('_load', []), ('add', ['one']), ('use', [None]),
@@ -245,6 +300,79 @@ class RealChain(unittest.TestCase):
         self.h.worker('add', ['Main', self.url + '/one'])
         return self.h.state()['active_id']
 
+    def test_subscription_formats_survive_live_update_and_failed_edit(self):
+        name = '🇭🇰 HK 01'
+        node = json.loads(self.provider(name))['proxies'][0]
+        forms = [
+            ('Proxy: ' + json.dumps([node])).encode(),
+            ('  - ' + json.dumps(node, ensure_ascii=False) + '\n  - ' + json.dumps(dict(node, name='Second'))).encode(),
+            json.dumps([node]).encode(),
+            base64.urlsafe_b64encode(self.provider(name)).rstrip(b'='),
+        ]
+        url = self.url + '/formats?token=TEST&flag=1'
+        link = 'clash://install-config?' + urllib.parse.urlencode({'url': url})
+        path = '/formats?token=TEST&flag=1'
+        Fixture.sources[path] = forms[0]
+        self.h.worker('add', ['Mixed', link])
+        self.assertEqual(self.h.state()['subscriptions'][0]['url'], url)
+        self.h.worker('add', ['Duplicate', url], ok=False)
+        self.h.worker('ensure')
+        self.h.worker('select', [name])
+        identity = self.h.state()['active_id']
+        for body in forms[1:]:
+            Fixture.sources[path] = body
+            self.h.worker('update', [identity])
+            self.assertEqual(self.h.api('/proxies/PROXY')['now'], name)
+            self.assertEqual(self.h.traffic(), b'UPSTREAM_OK')
+        before = self.h.state()
+        config = self.h.root / 'conf/config.yaml'
+        original = config.read_bytes()
+        self.h.worker('edit', [identity, self.url + '/bad'], ok=False)
+        self.assertEqual(self.h.state(), before)
+        self.assertEqual(config.read_bytes(), original)
+        self.assertEqual(self.h.traffic(), b'UPSTREAM_OK')
+
+    def test_legacy_url_name_is_hidden_but_still_updatable(self):
+        name = 'https://example.org/PRIVATE'
+        error = self.h.worker('add', [name, self.url + '/one'], ok=False)
+        self.assertIn('名称不能包含', error['error'])
+        self.assertNotIn('PRIVATE', str(error))
+        active = self.add()
+        state = self.h.state()
+        state['subscriptions'][0]['name'] = name
+        (self.h.root / 'runtime/mvp/state.json').write_text(json.dumps(state))
+        self.h.worker('update', [active])
+        self.h.worker('edit', [active, self.url + '/two'])
+        self.assertEqual(self.h.state()['subscriptions'][0]['name'], name)
+        self.assertNotIn('PRIVATE', str(self.h.worker('status')))
+
+    def test_meta_negotiation_and_committed_cache_retirement(self):
+        Fixture.sources['/negotiated'] = self.provider('Original')
+        self.h.worker('add', ['Example', self.url + '/negotiated'])
+        sub = self.h.state()['subscriptions'][0]
+        old = self.h.root / 'conf' / sub['cache']
+        self.assertEqual(old.stat().st_mode & 0o777, 0o600)
+        self.h.worker('update', [sub['id']])
+        self.assertTrue(old.exists())
+        self.h.worker('edit', [sub['id'], self.url + '/bad'], ok=False)
+        self.assertTrue(old.exists())
+        snapshot = self.h.worker('backup_create')
+        self.h.worker('edit', [sub['id'], self.url + '/two'])
+        self.assertFalse(old.exists())
+        new = self.h.root / 'conf' / self.h.state()['subscriptions'][0]['cache']
+        self.h.worker('remove', [sub['id']])
+        self.assertFalse(new.exists())
+        self.h.worker('backup_restore', [snapshot])
+        self.assertEqual(old.read_bytes(), Fixture.sources['/negotiated'])
+
+    def test_plain_and_base64_uris(self):
+        nodes = b'vless://12345678-1234-4321-8123-123456789abc@127.0.0.1:443?type=tcp&security=none#Test\ntrojan://example@127.0.0.1:443#Demo'
+        for i, body in enumerate([nodes, base64.encodebytes(nodes)]):
+            path = f'/uri{i}'
+            Fixture.sources[path] = body
+            self.h.worker('add', [f'Links{i}', self.url + path])
+            self.assertEqual(self.h.state()['subscriptions'][i]['nodes'], ['Test', 'Demo'])
+
     def test_delete_only_subscription_stops_core_and_allows_adding_again(self):
         identity = self.add()
         self.h.worker('ensure')
@@ -267,6 +395,58 @@ class RealChain(unittest.TestCase):
         self.assertTrue(self.h.worker('status')['running'])
         self.assertEqual(self.h.api('/providers/proxies/subscription')['proxies'][0]['name'], '本地 二')
         self.assertEqual(self.h.traffic(), b'UPSTREAM_OK')
+
+    def test_rejected_restore_preserves_only_backup_and_legacy_config(self):
+        active = self.add()
+        cache = self.h.root / 'conf' / self.h.state()['subscriptions'][0]['cache']
+        self.h.worker('backup_keep', ['1'])
+        snapshot = self.h.worker('backup_create')
+        self.h.worker('remove', [active])
+        config = self.h.root / 'conf/config.yaml'
+        config.write_bytes(b'legacy: configuration')
+        error = self.h.worker('backup_restore', [snapshot], ok=False)
+        self.assertIn('旧配置', error['error'])
+        self.assertEqual(self.h.worker('backup_list'), [snapshot])
+        self.assertFalse(cache.exists())
+        self.assertEqual(config.read_bytes(), b'legacy: configuration')
+
+    def test_failed_restore_keeps_snapshot_until_core_validation_succeeds(self):
+        self.add()
+        self.h.worker('backup_keep', ['1'])
+        snapshot = self.h.worker('backup_create')
+        self.h.worker('set_mode', ['direct'])
+        core = self.h.root / 'bin/mihomo'
+        core.chmod(0o600)
+        self.h.worker('backup_restore', [snapshot], ok=False)
+        self.assertIn(snapshot, self.h.worker('backup_list'))
+        self.assertEqual(self.h.state()['mode'], 'direct')
+        core.chmod(0o755)
+        self.h.worker('backup_restore', [snapshot])
+        self.assertEqual(self.h.state()['mode'], 'rule')
+        self.assertEqual(len(self.h.worker('backup_list')), 1)
+
+    def test_backup_rejects_absolute_directory_and_oversized_cache(self):
+        self.add()
+        state = self.h.state()
+        item = state['subscriptions'][0]
+        path = self.h.root / 'conf' / item['cache']
+        original = item['cache']
+        item['cache'] = str(path)
+        state_path = self.h.root / 'runtime/mvp/state.json'
+        state_path.write_text(json.dumps(state))
+        def rejected():
+            result = self.h.worker('backup_create', ok=False)
+            self.assertIn('缓存路径无效', result['error'])
+        rejected()
+        item['cache'] = original
+        state_path.write_text(json.dumps(state))
+        with path.open('wb') as file:
+            file.truncate(10 * 1024 * 1024 + 1)
+        rejected()
+        path.unlink()
+        path.mkdir()
+        rejected()
+        self.assertEqual(self.h.worker('backup_list'), [])
 
     def test_backup_restores_running_configuration_and_different_controller_secret(self):
         self.add()
@@ -464,7 +644,7 @@ class RealChain(unittest.TestCase):
         wait_for('请输入订阅地址')
         time.sleep(.1)  # Wait until the prompt has switched the tty to hidden input.
         Fixture.sources['/one?token=PLAIN_SECRET'] = self.provider('Plain Node')
-        os.write(master, (self.url + '/one?token=PLAIN_SECRET\r').encode())
+        os.write(master, ('\x1b[200~' + self.url + '/one?token=PLAIN_SECRET\n\x1b[201~\r').encode())
         wait_for('已添加并设为当前订阅')
         self.assertNotIn(b'PLAIN_SECRET', history)
         os.write(master, b'0\n')

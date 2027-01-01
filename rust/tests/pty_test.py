@@ -147,6 +147,11 @@ def cancel(signum, frame):
     with open(os.environ['TEST_WORKBENCH_CALLS'], 'a') as log:
         log.write(json.dumps({'action': 'signal', 'args': [action]}) + '\\n')
 signal.signal(signal.SIGINT, cancel)
+if action == 'update_all' and json.loads(os.environ['TEST_WORKBENCH_SLOW']).get(action) == 'partial':
+    state['subscriptions'][0]['nodes'] = ['REPLACED']
+    path.write_text(json.dumps(state))
+    print(json.dumps({'ok': False, 'error': '部分订阅更新失败，直连 HTTP 502，代理 HTTP 403'}))
+    sys.exit(1)
 if action == 'status':
     result = state
 elif action == 'select':
@@ -384,6 +389,41 @@ class WorkbenchPTYTests(unittest.TestCase):
         self.assertIn("*", terminal.screen.text)
         terminal.send(b"\x1b")
         self.assertFalse(terminal.calls("edit"))
+        terminal.quit()
+
+    def test_bracketed_paste_keeps_full_link_hidden_until_enter(self):
+        terminal = self.terminal()
+        terminal.send("3aExample\r")
+        link = 'https://example.invalid/' + 'x' * 4300 + '?token=PRIVATE'
+        terminal.send('\x1b[200~' + link + '\r\n\x1b[201~')
+        self.assertFalse(terminal.calls('add'))
+        terminal.send('\r')
+        terminal.wait_for(lambda: bool(terminal.calls('add')))
+        self.assertEqual(terminal.calls('add')[0]['args'], ['Example', link])
+        self.assertNotIn(b'PRIVATE', terminal.raw)
+        terminal.quit()
+        self.assertIn(b'\x1b[?2004l', terminal.raw)
+
+    def test_multiline_and_oversized_paste_do_not_submit_prefix(self):
+        terminal = self.terminal()
+        terminal.send("3e")
+        for text in ['https://example.invalid/PRIVATE\nq', 'a' * 16385]:
+            terminal.send('\x1b[200~' + text + '\x1b[201~\r')
+            self.assertFalse(terminal.calls('edit'))
+        self.assertNotIn(b'PRIVATE', terminal.raw)
+        terminal.send('\x15https://example.invalid/ok\r')
+        terminal.wait_for(lambda: bool(terminal.calls('edit')))
+        self.assertEqual(terminal.calls('edit')[0]['args'], ['main', 'https://example.invalid/ok'])
+        terminal.quit()
+
+    def test_partial_bulk_update_refreshes_state_and_preserves_error(self):
+        terminal = self.terminal(cols=40, slow={'update_all': 'partial'})
+        terminal.send('5j\r')
+        terminal.wait_for(lambda: len(terminal.calls('status')) >= 2)
+        terminal.wait_for(lambda: '部分订阅更新失败' in terminal.screen.text)
+        self.assertIn('403', terminal.screen.text)
+        terminal.send('1')
+        self.assertIn('REPLACED', terminal.screen.text)
         terminal.quit()
 
     def test_resize_preserves_keyboard_operation_and_eof_restores_terminal(self):

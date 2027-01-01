@@ -81,7 +81,7 @@ impl Worker {
         self.output.seek(SeekFrom::Start(0))?;
         let mut body = Vec::new();
         (&mut self.output)
-            .take((crate::manager::LIMIT + 1) as u64)
+            .take((crate::LIMIT + 1) as u64)
             .read_to_end(&mut body)?;
         let payload = serde_json::from_slice::<Value>(&body).ok();
         Ok(Some(match payload {
@@ -245,13 +245,20 @@ impl Workbench {
                             self.notice("检测完成。", false);
                         }
                         _ => {
-                            if ["use", "update", "edit"].contains(&action.as_str()) {
+                            if ["use", "update", "edit", "backup_restore"]
+                                .contains(&action.as_str())
+                            {
                                 self.delays.clear();
                             }
                             self.notice(result.as_str().unwrap_or("操作已完成。"), false);
                             self.refresh = true;
                         }
                     }
+                }
+                // A bulk update can commit earlier entries even if a later one fails.
+                if action == "update_all" {
+                    self.delays.clear();
+                    self.refresh = true;
                 }
                 if self.quitting {
                     self.running = false;
@@ -272,10 +279,16 @@ impl Workbench {
     }
     fn items(&self) -> Vec<Value> {
         match self.page {
-            0=>active(&self.state).and_then(|s|s["nodes"].as_array()).map(|nodes| {
-                std::iter::once(json!("AUTO")).chain(nodes.iter().filter(|v|!["AUTO","PROXY"].contains(&v.as_str().unwrap_or(""))).cloned())
-                    .filter(|v|node_label(v.as_str().unwrap_or("")).to_lowercase().contains(&self.query.to_lowercase())).collect()
-            }).unwrap_or_default(),
+            0 => {
+                let Some(nodes) = active(&self.state).and_then(|s| s["nodes"].as_array()) else {
+                    return vec![];
+                };
+                let query = self.query.to_lowercase();
+                std::iter::once("AUTO")
+                    .chain(nodes.iter().filter_map(Value::as_str).filter(|n| !matches!(*n, "AUTO" | "PROXY")))
+                    .filter(|n| query.is_empty() || node_label(n).to_lowercase().contains(&query))
+                    .map(Value::from).collect()
+            }
             1=>MODES.iter().map(|(id,name,description)|json!({"id":id,"name":name,"description":description})).collect(),
             2=>self.state["subscriptions"].as_array().cloned().unwrap_or_default(),
             3=>vec![json!({"id":"diagnose","name":"重新检测"}),json!({"id":"restart","name":"重启核心"}),json!({"id":"stop","name":"停止核心"})],
@@ -436,6 +449,31 @@ impl Workbench {
             },
         }
     }
+    fn paste(&mut self, pasted: &str) {
+        let Some(Dialog::Form {
+            field,
+            value,
+            error,
+            ..
+        }) = &mut self.dialog
+        else {
+            return;
+        };
+        let pasted = pasted.trim();
+        Self::append_input(field, value, error, pasted);
+    }
+
+    fn append_input(field: &str, value: &mut String, error: &mut String, input: &str) {
+        let limit = if field == "url" {
+            crate::MAX_INPUT
+        } else {
+            120
+        };
+        match crate::output::append_input(value, input, limit) {
+            Ok(()) => error.clear(),
+            Err(e) => *error = e.to_string(),
+        }
+    }
     fn dialog_key(&mut self, manager: &Manager, key: KeyEvent) {
         let Some(mut dialog) = self.dialog.take() else {
             return;
@@ -480,6 +518,10 @@ impl Workbench {
             } => {
                 if key.code == K::Enter {
                     let input = value.trim().to_owned();
+                    if !error.is_empty() {
+                        self.dialog = Some(dialog);
+                        return;
+                    }
                     if kind == "search" {
                         self.query = input;
                         self.indices[0] = 0;
@@ -538,12 +580,8 @@ impl Workbench {
                     value.clear();
                     error.clear();
                 } else if let K::Char(c) = key.code {
-                    if !key.modifiers.contains(KeyModifiers::CONTROL)
-                        && !c.is_control()
-                        && value.chars().count() < if field == "url" { 4096 } else { 120 }
-                    {
-                        value.push(c);
-                        error.clear();
+                    if !key.modifiers.contains(KeyModifiers::CONTROL) && !c.is_control() {
+                        Self::append_input(field, value, error, c.encode_utf8(&mut [0; 4]));
                     }
                 }
             }
@@ -851,7 +889,7 @@ impl Workbench {
         if detail <= bottom {
             line(frame, x, detail, width);
             put(frame, x, detail, " 所选项目 ", width, bold);
-            let selected = self.selection();
+            let selected = items.get(index);
             let body = match (self.page, selected) {
                 (0, Some(item)) => format!(
                     "{}\n延迟：{}\nEnter 使用  / 搜索  t 全部测速",
@@ -860,14 +898,14 @@ impl Workbench {
                 ),
                 (1, Some(item)) => format!(
                     "{}\n{}\n模式只影响接入核心的流量。",
-                    text(&item, "name"),
-                    text(&item, "description")
+                    text(item, "name"),
+                    text(item, "description")
                 ),
                 (2, Some(item)) => format!(
                     "{} · {} 个节点\n更新时间：{}\nEnter 使用  u 更新  e 编辑  d 删除",
-                    clean(text(&item, "name")),
+                    clean(text(item, "name")),
                     item["nodes"].as_array().map_or(0, Vec::len),
-                    clean(text(&item, "updated"))
+                    clean(text(item, "updated"))
                 ),
                 (3, _) => self.diagnostics.join("\n"),
                 (4, _) => format!(
@@ -898,36 +936,36 @@ impl Workbench {
         } else {
             self.message.clone()
         };
-        put(
-            frame,
-            1,
-            h - 4,
-            &message,
-            w - 2,
-            if self.error {
-                Style::default().fg(Color::Red)
-            } else {
-                Style::default()
-            },
-        );
-        let context = match self.page {
-            0 => "Enter 使用  / 搜索  t 全测",
-            1 => "Enter 应用模式",
-            2 => "Enter 使用  a 添加  u 更新  e 编辑  d 删除",
-            _ => "Enter 执行  r 重新检测  R 重启",
+        let style = if self.error {
+            Style::default().fg(Color::Red)
+        } else {
+            Style::default()
         };
-        put(
-            frame,
-            1,
-            h - 3,
-            &if self.nav {
-                "↑↓/jk 切换任务并预览  →/Tab/Enter 进入内容".into()
-            } else {
-                format!("←→/Tab 区域  ↑↓/jk 浏览  {context}")
-            },
-            w - 2,
-            Style::default(),
-        );
+        let long_error = self.job.is_none() && self.error && message.width() > (w - 2) as usize;
+        if long_error {
+            paragraph(frame, Rect::new(1, h - 4, w - 2, 2), &message, style);
+        } else {
+            put(frame, 1, h - 4, &message, w - 2, style);
+            let context = match self.page {
+                0 => "Enter 使用  / 搜索  t 全测",
+                1 => "Enter 应用模式",
+                2 => "Enter 使用  a 添加  u 更新  e 编辑  d 删除",
+                3 => "Enter 执行  r 重新检测  R 重启",
+                _ => "Enter 设置或执行  r 刷新",
+            };
+            put(
+                frame,
+                1,
+                h - 3,
+                &if self.nav {
+                    "↑↓/jk 切换任务并预览  →/Tab/Enter 进入内容".into()
+                } else {
+                    format!("←→/Tab 区域  ↑↓/jk 浏览  {context}")
+                },
+                w - 2,
+                Style::default(),
+            );
+        }
         put(
             frame,
             1,
@@ -1119,9 +1157,12 @@ pub fn run(manager: &Manager) -> Result<()> {
     let mut terminal = ratatui::try_init()
         .context("当前终端无法打开工作台，请检查 TERM 或使用 clash menu --plain。")?;
     let result = (|| -> Result<()> {
+        crossterm::execute!(std::io::stdout(), event::EnableBracketedPaste)?;
         let mut app = Workbench::default();
         app.submit(manager, "status", vec![], "读取状态");
+        let mut redraw = true;
         while app.running {
+            let busy = app.job.is_some();
             app.poll(manager)?;
             if closed.0.load(Ordering::Relaxed) {
                 app.quit();
@@ -1129,12 +1170,16 @@ pub fn run(manager: &Manager) -> Result<()> {
             if !app.running {
                 break;
             }
-            terminal.draw(|frame| app.render(frame))?;
+            if redraw || busy || app.job.is_some() {
+                terminal.draw(|frame| app.render(frame))?;
+            }
+            redraw = true;
             match event::poll(Duration::from_millis(80)) {
                 Ok(true) => match event::read() {
                     Ok(Event::Key(key)) if key.kind != KeyEventKind::Release => {
                         app.key(manager, key)
                     }
+                    Ok(Event::Paste(value)) => app.paste(&value),
                     Ok(_) => {}
                     Err(_) => {
                         app.quit();
@@ -1145,7 +1190,7 @@ pub fn run(manager: &Manager) -> Result<()> {
                         break;
                     }
                 },
-                Ok(false) => {}
+                Ok(false) => redraw = false,
                 Err(_) => {
                     app.quit();
                     break;
@@ -1154,8 +1199,10 @@ pub fn run(manager: &Manager) -> Result<()> {
         }
         Ok(())
     })();
+    let disabled = crossterm::execute!(std::io::stdout(), event::DisableBracketedPaste);
     ratatui::restore();
-    result
+    result?;
+    Ok(disabled?)
 }
 
 #[cfg(test)]

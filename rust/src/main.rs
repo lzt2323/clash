@@ -8,6 +8,7 @@ mod output;
 mod plain;
 mod shell;
 mod storage;
+mod subscription;
 mod ui;
 
 use anyhow::{bail, Context, Result};
@@ -16,6 +17,10 @@ use serde_json::{json, Value};
 use std::io::{BufRead, Read, Write};
 use std::path::PathBuf;
 use storage::Lock;
+
+const CORE_VERSION: &str = "v1.19.29";
+const LIMIT: usize = 10 * 1024 * 1024;
+const MAX_INPUT: usize = 16_384;
 
 fn root(args: &mut Vec<String>) -> Result<PathBuf> {
     let explicit = if args.first().is_some_and(|s| s == "--root") {
