@@ -3,8 +3,7 @@
 set -euo pipefail
 umask 077
 
-RELEASE_TAG=rust-v0.6.0
-REPOSITORY=${CLASH_INSTALL_REPOSITORY:-lzt2323/clash}
+RELEASE_TAG=rust-v0.7.0
 
 fail() { printf '错误：%s\n' "$*" >&2; exit 1; }
 usage() {
@@ -13,7 +12,7 @@ Clash Linux 一键安装器
 用法：bash install.sh [选项]
   --prefix DIRECTORY   安装目录，默认 ~/.local/share/clash-linux-rust
   --yes                使用默认目录，不询问（也可用 --prefix 指定）
-  --archive FILE       使用本地 Rust 发行包；默认从 GitHub Releases 下载
+  --archive FILE       使用本地 Rust 发行包；默认从项目下载站获取完整包
   --sha256 HASH        本地包的 SHA-256；省略时读取 FILE.sha256
   --core FILE          复用现有 Mihomo 核心（仅新安装）
   --import-data DIR    显式导入旧版订阅（仅新安装）
@@ -81,8 +80,16 @@ main() {
         if [ -z "$archive" ]; then
             [ -z "$checksum" ] || fail '--sha256 只用于 --archive 本地安装。'
             command -v curl >/dev/null || fail '缺少 curl，请先安装 curl。'
-            [[ "$REPOSITORY" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || fail 'GitHub 仓库名无效。'
-            local base=${CLASH_INSTALL_BASE_URL:-https://github.com/${REPOSITORY}/releases/download/${RELEASE_TAG}}
+            # Custom mirrors may only host the original thin archive.
+            local base=${CLASH_INSTALL_BASE_URL:-}
+            if [ -z "$base" ] && [ -n "${CLASH_INSTALL_REPOSITORY:-}" ]; then
+                [[ "$CLASH_INSTALL_REPOSITORY" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || fail 'GitHub 仓库名无效。'
+                base=https://github.com/${CLASH_INSTALL_REPOSITORY}/releases/download/${RELEASE_TAG}
+            fi
+            if [ -z "$base" ]; then
+                base=https://sub.lzt23.com/clash/${RELEASE_TAG}
+                name=clash-linux-rust-${target}-offline.tar.gz
+            fi
             [[ "$base" == https://* && "$base" != *$'\n'* && "${base#https://}" != *@* ]] || fail '发行地址必须使用不含账号密码的 HTTPS URL。'
             archive=$work/$name
             printf '正在获取 Clash Linux %s…\n' "$RELEASE_TAG"

@@ -841,6 +841,29 @@ else:
                               env=env or self.env, text=True, capture_output=True, timeout=40)
 
     @unittest.skipUnless(sys.platform == 'linux' and platform.machine() == 'x86_64', 'Linux x86_64 bootstrap')
+    def test_bootstrap_prefers_complete_package_and_respects_explicit_mirrors(self):
+        # Capture the first download and fail closed without contacting any real site.
+        curl = self.root / 'curl'
+        curl.write_text('#!/bin/bash\nprintf "%s\\n" "$@" > "$REQUEST"\nexit 22\n')
+        curl.chmod(0o755)
+        request = self.root / 'request'
+        env = dict(self.env, PATH=str(self.root) + ':' + self.env['PATH'], REQUEST=str(request))
+        version = json.loads(subprocess.check_output([str(BINARY), '--build-info']))['version']
+        tag = 'rust-v' + version
+        name = 'clash-linux-rust-x86_64-unknown-linux-gnu'
+        for repo, base, expected in [
+            ('', '', f'https://sub.lzt23.com/clash/{tag}/{name}-offline.tar.gz'),
+            ('example/repo', '', f'https://github.com/example/repo/releases/download/{tag}/{name}.tar.gz'),
+            ('example/repo', 'https://example.org/files/', f'https://example.org/files/{name}.tar.gz'),
+        ]:
+            env.update(CLASH_INSTALL_REPOSITORY=repo, CLASH_INSTALL_BASE_URL=base)
+            result = self.bootstrap(self.root / 'target', env=env)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual([s for s in request.read_text().splitlines() if s.startswith('https:')], [expected])
+            self.assertFalse((self.root / 'target').exists())
+            request.unlink()
+
+    @unittest.skipUnless(sys.platform == 'linux' and platform.machine() == 'x86_64', 'Linux x86_64 bootstrap')
     def test_bootstrap_offline_install_and_repeat_upgrade_preserve_data(self):
         archive, checksum = self.archive()
         prefix = self.root / 'bootstrap install with spaces'

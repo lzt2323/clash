@@ -1,23 +1,23 @@
 # Clash Linux · 使用与开发
 
-独立 Rust 管理程序，当前版本 0.6.0。日常运行不需要 Python、Rust、Cargo、Node.js 或额外 TUI 动态库；Mihomo 保持独立。
+独立 Rust 管理程序，当前版本 0.7.0。日常运行不需要 Python、Rust、Cargo、Node.js 或额外 TUI 动态库；Mihomo 保持独立。
 
 ## 一键安装
 
-当前发行版为 [Clash Linux 0.6.0](https://github.com/lzt2323/clash/releases/tag/rust-v0.6.0)，可直接安装：
+Linux x86_64 默认从项目下载站获取含 Mihomo v1.19.29 的完整包。脚本、压缩包和校验文件都由同一 HTTPS 站点提供，首次安装无需连接 GitHub。
 
 ```bash
-curl -fsSL https://github.com/lzt2323/clash/releases/download/rust-v0.6.0/install.sh -o /tmp/clash-install.sh && bash /tmp/clash-install.sh
+curl -fsS https://sub.lzt23.com/clash/install.sh | bash
 ```
 
 安装器仅支持 Linux x86_64 glibc，需要 Bash、curl、tar、gzip、sha256sum、getconf 等系统命令；无需 Python、jq 或编译工具。首次默认安装到 `~/.local/share/clash-linux-rust`，核心独立安装。当前终端按输出执行 `source`；以后新 Bash / Zsh 会话直接使用 `clash`。
 
 `install.sh` 会在终端询问安装目录：显示默认值，回车接受，也可输入绝对路径、相对路径或 `~/` 路径（支持空格）。`curl … | bash` 从 `/dev/tty` 读取选择。`--prefix` 或 `--yes` 跳过询问；没有交互终端时自动使用默认目录，始终打印最终路径。升级自定义目录时请再次选择同一目录。
 
-直接从 GitHub 下载并指定目录：
+指定安装目录
 
 ```bash
-curl -fsSL https://github.com/lzt2323/clash/releases/download/rust-v0.6.0/install.sh -o /tmp/clash-install.sh && bash /tmp/clash-install.sh --prefix "$HOME/apps/clash-linux"
+curl -fsS https://sub.lzt23.com/clash/install.sh | bash -s -- --prefix "$HOME/apps/clash-linux"
 ```
 
 自定义目录或使用本地发行包：
@@ -29,15 +29,15 @@ bash install.sh --archive /path/clash-linux-rust-x86_64-unknown-linux-gnu.tar.gz
 
 本地安装默认读取压缩包旁的 `.sha256`，也可显式传入 `--sha256 HASH`。`--core /path/mihomo`、`--import-data /old/install`、`--skip-core` 仅用于新安装；`--no-shell` 可跳过 shell 集成。已安装时再次运行会复用现有升级 / 回滚机制，不覆盖已有回滚备份。
 
-下载源可用 `CLASH_INSTALL_REPOSITORY=owner/repo` 切换 GitHub 仓库，或使用 `CLASH_INSTALL_BASE_URL=https://.../rust-v0.6.0` 指定包含同名包与校验文件的 HTTPS 目录。下载和重定向均要求 HTTPS；校验失败时不会执行包内程序。
+需要固定版本时，可使用 [0.7.0 安装脚本](https://sub.lzt23.com/clash/rust-v0.7.0/install.sh) 和 [校验清单](https://sub.lzt23.com/clash/rust-v0.7.0/SHA256SUMS)。下载与重定向均要求 HTTPS，校验失败立即停止。
 
-GitHub 下载不畅时，可使用已有 HTTP(S) 代理，或在可访问 GitHub 的机器下载 `install.sh`、发行包及 `.sha256` 后传入目标机器，使用上述 `--archive` 安装。首次离线安装还需通过 `--core /path/mihomo` 提供对应平台的 Mihomo 核心。仅镜像脚本不能解决后续发行包和核心下载；`CLASH_INSTALL_BASE_URL` 仅替换管理程序包及校验文件地址，不替换核心下载源。
+如需保留原有镜像，可设置 `CLASH_INSTALL_BASE_URL` 指向包含精简包及其 `.sha256` 的 HTTPS 目录。它优先于 `CLASH_INSTALL_REPOSITORY=owner/repo`。两个覆盖选项都沿用原精简包文件名，首次安装还需下载核心或提供 `--core`。使用本地完整包时无需另备核心。
 
 原生程序也支持 `./clash self-install --archive FILE --sha256 HASH`，从经过校验的发行包安装全部许可证与元数据。安装器只负责下载和引导，配置与生命周期逻辑仍由 Rust 执行。
 
-## 订阅导入（本分支，尚未发布）
+## 订阅导入
 
-在工作台按 `3`、`a`，输入简短名称，回车后粘贴一条订阅地址，再按回车确认。地址输入会隐藏。按 `Ctrl+U` 清空重填，按 `Esc` 取消。已安装的 0.6.0 发行包不包含本节改进。
+在工作台按 `3`、`a`，输入简短名称，回车后粘贴一条订阅地址，再按回车确认。地址输入会隐藏。按 `Ctrl+U` 清空重填，按 `Esc` 取消。
 
 - 接受 HTTP(S) 地址，以及 `clash://install-config` 或 `clash-verge://install-config` 中经过 URL 编码的单个 `url` 参数。地址上限为 16,384 个字符。粘贴多行或超长内容会报错。
 - 用 `clash.meta/v1.19.29` 请求订阅，按内容识别 Clash YAML、旧式顶层 `Proxy:`、节点数组和 Mihomo 支持的节点链接列表，也处理单层标准或 URL 安全 Base64。下载体和转换结果分别限制在 10 MiB。只导入节点，保留本机规则和控制端口设置。
@@ -144,7 +144,7 @@ clash uninstall --purge  # 删除当前安装及数据
 Rust 发行源尚未公开发布。在线检查 / 升级可用 `CLASH_RUST_RELEASE_URL=https://.../latest.json` 配置专用元数据；不会使用现有 Python 发行源。元数据格式：
 
 ```json
-{"format":1,"implementation":"rust","version":"0.6.0","assets":{"x86_64":{"url":"https://example.com/release.tar.gz","sha256":"64位SHA-256"}}}
+{"format":1,"implementation":"rust","version":"0.7.0","assets":{"x86_64":{"url":"https://example.com/release.tar.gz","sha256":"64位SHA-256"}}}
 ```
 
 升级保留配置、订阅、Mihomo 和运行状态。旧管理程序保存在安装目录同级的 `.安装目录名.rust-previous`；回滚使用当前数据。已有备份时下一次升级会要求先将备份移走，避免静默丢弃备份。恢复失败的版本保留在同级 `.clash-rust-upgrade-*.failed` 目录中，供检查。
