@@ -16,7 +16,8 @@
 </picture>
 
 - **管理订阅**：保存多个订阅，更新内容，按需切换。
-- **选择节点**：搜索节点、测试延迟，切换规则 / 全局 / 直连模式。
+- **选择节点**时，列表随窗口大小排成 1 至 3 列。按 `/` 搜索，按 `t` 查看全部节点的测速进度，按 Enter 使用所选节点。
+- **切换模式**时，可选规则、全局或直连。
 - **开关代理**：在任意目录输入 `clash` 打开工作台，用 `clash on` 开启当前终端代理。
 - **查看状态**：检查核心和当前终端代理，查看连接诊断与实时日志。
 
@@ -24,7 +25,7 @@
 
 ## 下载与安装
 
-当前版本 **0.7.0** 支持 Linux x86_64 / amd64，需要 glibc 和 libgcc。一键安装通过项目下载站获取管理程序和 Mihomo 核心，首次安装无需访问 GitHub，也无需 sudo、Python、Rust 或 Node.js。
+当前版本 **0.8.1** 支持 Linux x86_64 / amd64，需要 glibc 和 libgcc。一键安装通过项目下载站获取管理程序和 Mihomo 核心，首次安装无需访问 GitHub，也无需 sudo、Python、Rust 或 Node.js。
 
 ### 一键安装
 
@@ -46,10 +47,10 @@ curl -fsS https://sub.lzt23.com/clash/install.sh | bash -s -- --prefix "$HOME/ap
 
 | Linux x86_64 | 项目下载站 | 校验 |
 | --- | --- | --- |
-| 完整包，含 Mihomo v1.19.29 | [下载完整包](https://sub.lzt23.com/clash/rust-v0.7.0/clash-linux-rust-x86_64-unknown-linux-gnu-offline.tar.gz) | [SHA-256](https://sub.lzt23.com/clash/rust-v0.7.0/clash-linux-rust-x86_64-unknown-linux-gnu-offline.tar.gz.sha256) |
-| 精简包，需另备或下载核心 | [下载精简包](https://sub.lzt23.com/clash/rust-v0.7.0/clash-linux-rust-x86_64-unknown-linux-gnu.tar.gz) | [SHA-256](https://sub.lzt23.com/clash/rust-v0.7.0/clash-linux-rust-x86_64-unknown-linux-gnu.tar.gz.sha256) |
+| 完整包，含 Mihomo v1.19.29 | [下载完整包](https://sub.lzt23.com/clash/rust-v0.8.1/clash-linux-rust-x86_64-unknown-linux-gnu-offline.tar.gz) | [SHA-256](https://sub.lzt23.com/clash/rust-v0.8.1/clash-linux-rust-x86_64-unknown-linux-gnu-offline.tar.gz.sha256) |
+| 精简包，需另备或下载核心 | [下载精简包](https://sub.lzt23.com/clash/rust-v0.8.1/clash-linux-rust-x86_64-unknown-linux-gnu.tar.gz) | [SHA-256](https://sub.lzt23.com/clash/rust-v0.8.1/clash-linux-rust-x86_64-unknown-linux-gnu.tar.gz.sha256) |
 
-[全部校验值](https://sub.lzt23.com/clash/rust-v0.7.0/SHA256SUMS) · [GitHub Releases 备用下载](https://github.com/lzt2323/clash/releases/tag/rust-v0.7.0)
+[全部校验值](https://sub.lzt23.com/clash/rust-v0.8.1/SHA256SUMS) · [GitHub Releases 备用下载](https://github.com/lzt2323/clash/releases/tag/rust-v0.8.1)
 
 ### 离线安装（完整包）
 
