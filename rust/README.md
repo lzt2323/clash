@@ -1,6 +1,6 @@
 # Clash Linux · 使用与开发
 
-独立 Rust 管理程序，当前版本 0.8.0。日常运行不需要 Python、Rust、Cargo、Node.js 或额外 TUI 动态库；Mihomo 保持独立。
+独立 Rust 管理程序，当前版本 0.8.1。日常运行不需要 Python、Rust、Cargo、Node.js 或额外 TUI 动态库；Mihomo 保持独立。
 
 ## 一键安装
 
@@ -29,7 +29,7 @@ bash install.sh --archive /path/clash-linux-rust-x86_64-unknown-linux-gnu.tar.gz
 
 本地安装默认读取压缩包旁的 `.sha256`，也可显式传入 `--sha256 HASH`。`--core /path/mihomo`、`--import-data /old/install`、`--skip-core` 仅用于新安装；`--no-shell` 可跳过 shell 集成。已安装时再次运行会复用现有升级 / 回滚机制，不覆盖已有回滚备份。
 
-需要固定版本时，可使用 [0.8.0 安装脚本](https://sub.lzt23.com/clash/rust-v0.8.0/install.sh) 和 [校验清单](https://sub.lzt23.com/clash/rust-v0.8.0/SHA256SUMS)。下载与重定向均要求 HTTPS，校验失败立即停止。
+需要固定版本时，可使用 [0.8.1 安装脚本](https://sub.lzt23.com/clash/rust-v0.8.1/install.sh) 和 [校验清单](https://sub.lzt23.com/clash/rust-v0.8.1/SHA256SUMS)。下载与重定向均要求 HTTPS，校验失败立即停止。
 
 如需保留原有镜像，可设置 `CLASH_INSTALL_BASE_URL` 指向包含精简包及其 `.sha256` 的 HTTPS 目录。它优先于 `CLASH_INSTALL_REPOSITORY=owner/repo`。两个覆盖选项都沿用原精简包文件名，首次安装还需下载核心或提供 `--core`。使用本地完整包时无需另备核心。
 
@@ -92,6 +92,8 @@ clash
 
 Bash/Zsh 的当前环境只能由 shell 改变；独立程序 `on/off` 输出环境脚本。未安装集成时使用 `eval "$(/path/to/clash on)"`。新 SSH 会话单独运行 `clash on`；`off` 保留核心运行，`stop` 影响所有依赖此核心的会话。
 
+启动时，控制接口可能先于代理端口就绪。规则和直连模式用不带凭据的本机请求确认代理可转发，最长等待 5 秒。全局模式通过控制接口同步应用配置，不把本机探测请求交给订阅节点。以上检查不代表外部节点一定可用。
+
 ## 终端交互
 
 - 窗口至少 96 列、18 行时显示侧栏，较窄或较矮时显示顶部导航。最小可操作尺寸为 30 列、12 行。再缩小时只接受退出，放大可恢复操作。设置 `NO_COLOR=1` 可禁用配色。
@@ -144,7 +146,7 @@ clash uninstall --purge  # 删除当前安装及数据
 Rust 发行源尚未公开发布。在线检查 / 升级可用 `CLASH_RUST_RELEASE_URL=https://.../latest.json` 配置专用元数据；不会使用现有 Python 发行源。元数据格式：
 
 ```json
-{"format":1,"implementation":"rust","version":"0.8.0","assets":{"x86_64":{"url":"https://example.com/release.tar.gz","sha256":"64位SHA-256"}}}
+{"format":1,"implementation":"rust","version":"0.8.1","assets":{"x86_64":{"url":"https://example.com/release.tar.gz","sha256":"64位SHA-256"}}}
 ```
 
 升级保留配置、订阅、Mihomo 和运行状态。旧管理程序保存在安装目录同级的 `.安装目录名.rust-previous`；回滚使用当前数据。已有备份时下一次升级会要求先将备份移走，避免静默丢弃备份。恢复失败的版本保留在同级 `.clash-rust-upgrade-*.failed` 目录中，供检查。

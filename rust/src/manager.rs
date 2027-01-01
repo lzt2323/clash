@@ -85,7 +85,7 @@ fn local_url(value: &str, scheme: &str) -> Result<Url> {
     let url = Url::parse(value).context("代理或控制端口格式无效。")?;
     if url.scheme() != scheme
         || url.host_str() != Some("127.0.0.1")
-        || url.port().is_none()
+        || matches!(url.port(), None | Some(0))
         || !url.username().is_empty()
         || url.password().is_some()
         || !matches!(url.path(), "" | "/")
@@ -226,6 +226,55 @@ impl Manager {
     pub fn healthy(&self, state: &State) -> bool {
         self.core.running() && self.api(state, "/version", "GET", None).is_ok()
     }
+    fn start_core(&self, state: &State) -> Result<()> {
+        // The controller can answer /version before initial ApplyConfig even
+        // starts. Bound listener ports show that the first load is underway.
+        self.core.start(|| {
+            self.api(state, "/configs", "GET", None)
+                .is_ok_and(|config| {
+                    config["port"] == self.http_url.port().unwrap()
+                        && config["socks-port"] == self.socks_url.port().unwrap()
+                })
+        })?;
+        if let Err(error) = self
+            .wait_for_forwarding(state)
+            .and_then(|_| self.restore_selection(state))
+        {
+            self.core.stop()?;
+            return Err(error);
+        }
+        Ok(())
+    }
+    fn wait_for_forwarding(&self, state: &State) -> Result<()> {
+        // Global mode can forward even 127.0.0.1 to an upstream. ApplyConfig
+        // serializes with startup and returns after OnRunning without rebinding ports.
+        if state.mode == "global" {
+            return self.apply_config(state, false);
+        }
+        let proxy = ureq::Proxy::new(self.http_url.as_str()).context("代理地址无效。")?;
+        let probe = ureq::AgentBuilder::new()
+            .try_proxy_from_env(false)
+            .proxy(proxy)
+            .redirects(0)
+            .build();
+        let target = self.api_url.join("version")?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+            // Never send the controller secret through a proxy. The expected
+            // 401 proves the anonymous request reached the local controller.
+            let reply = probe
+                .get(target.as_str())
+                .timeout(remaining.min(Duration::from_millis(500)))
+                .call();
+            if matches!(reply, Err(ureq::Error::Status(401, _))) {
+                return Ok(());
+            }
+            thread::sleep(
+                Duration::from_millis(20).min(deadline.saturating_duration_since(Instant::now())),
+            );
+        }
+        bail!("核心已启动，但本地代理尚未就绪，请检查运行日志。")
+    }
     fn provider_names(body: &[u8]) -> Result<Vec<String>> {
         // Ignore per-node metadata and latency history, even for large providers.
         #[derive(Deserialize)]
@@ -357,15 +406,16 @@ impl Manager {
         )?;
         Ok(())
     }
-    fn reload(&self, state: &State) -> Result<()> {
+    fn apply_config(&self, state: &State, rebind: bool) -> Result<()> {
         self.api(
             state,
-            "/configs?force=true",
+            &format!("/configs?force={rebind}"),
             "PUT",
             Some(json!({"path":self.config_path()})),
         )?;
-        self.restore_selection(state)
+        Ok(())
     }
+
     pub fn recover(&self) -> Result<()> {
         if !self.journal().exists() {
             return Ok(());
@@ -377,13 +427,15 @@ impl Manager {
             None => remove_file(&self.config_path())?,
         }
         if record.running {
-            if !self.healthy(&record.state) {
+            if self.healthy(&record.state) {
+                self.apply_config(&record.state, true)?;
+                self.restore_selection(&record.state)?;
+            } else {
                 if self.core.running() {
                     self.core.stop()?;
                 }
-                self.core.start(|| self.healthy(&record.state))?;
+                self.start_core(&record.state)?;
             }
-            self.reload(&record.state)?;
         }
         if record.had_state {
             self.save(&record.state)?;
@@ -437,16 +489,11 @@ impl Manager {
                     // Mihomo's reload endpoint does not replace controller auth.
                     if old.secret != new.secret {
                         self.core.stop()?;
-                        self.core.start(|| self.healthy(new))?;
+                        self.start_core(new)?;
                     } else {
-                        self.api(
-                            old,
-                            "/configs?force=true",
-                            "PUT",
-                            Some(json!({"path":self.config_path()})),
-                        )?;
+                        self.apply_config(old, true)?;
+                        self.restore_selection(new)?;
                     }
-                    self.restore_selection(new)?;
                 }
                 self.save(new)?;
                 remove_file(&self.journal())
@@ -604,11 +651,7 @@ impl Manager {
         validation?;
         self.cancel.checkpoint()?;
         atomic(&self.config_path(), config)?;
-        self.core.start(|| self.healthy(&state))?;
-        if let Err(error) = self.restore_selection(&state) {
-            self.core.stop()?;
-            return Err(error);
-        }
+        self.start_core(&state)?;
         Ok(json!("核心已启动。"))
     }
     pub fn delays_all(
@@ -928,6 +971,76 @@ fn timestamp() -> String {
 mod tests {
     use super::*;
     #[test]
+    fn readiness_retries_502_without_proxying_credentials_or_global_traffic() {
+        use std::io::{BufRead, BufReader, Write};
+        let root = tempfile::tempdir().unwrap();
+        let mut manager = Manager::new(root.path().into()).unwrap();
+        let mut state = manager.load().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        manager.http_url =
+            Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let controller = TcpListener::bind("127.0.0.1:0").unwrap();
+        manager.api_url =
+            Url::parse(&format!("http://{}", controller.local_addr().unwrap())).unwrap();
+        let target = format!("GET {}version ", manager.api_url);
+        let mock = thread::spawn(move || {
+            for code in [502, 401, 401, 204] {
+                let server = if code == 204 { &controller } else { &listener };
+                server.set_nonblocking(true).unwrap();
+                let deadline = Instant::now() + Duration::from_secs(3);
+                let mut socket = loop {
+                    match server.accept() {
+                        Ok((socket, _)) => break socket,
+                        Err(e)
+                            if e.kind() == std::io::ErrorKind::WouldBlock
+                                && Instant::now() < deadline =>
+                        {
+                            thread::sleep(Duration::from_millis(2))
+                        }
+                        Err(e) => panic!("missing request for HTTP {code}: {e}"),
+                    }
+                };
+                socket.set_nonblocking(false).unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut reader = BufReader::new(&socket);
+                let headers = reader
+                    .by_ref()
+                    .lines()
+                    .map(Result::unwrap)
+                    .take_while(|l| !l.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if code == 204 {
+                    assert!(headers.starts_with("PUT /configs?force=false "));
+                    let length = headers
+                        .to_lowercase()
+                        .lines()
+                        .find_map(|line| line.strip_prefix("content-length: "))
+                        .unwrap()
+                        .parse::<usize>()
+                        .unwrap();
+                    reader.read_exact(&mut vec![0; length]).unwrap();
+                } else {
+                    assert!(headers.starts_with(&target));
+                    assert!(!headers.to_lowercase().contains("authorization:"));
+                }
+                write!(
+                    socket,
+                    "HTTP/1.1 {code} Mock\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                .unwrap();
+            }
+        });
+        for mode in ["rule", "direct", "global"] {
+            state.mode = mode.into();
+            manager.wait_for_forwarding(&state).unwrap();
+        }
+        mock.join().unwrap();
+    }
+
+    #[test]
     fn provider_reads_only_ordered_unique_names() {
         let response = br#"{"proxies":[{"name":"B","history":[{"delay":2}]},{"name":"A"}]}"#;
         assert_eq!(Manager::provider_names(response).unwrap(), ["B", "A"]);
@@ -945,6 +1058,7 @@ mod tests {
     fn rejects_remote_controller_and_malformed_subscription_urls() {
         for url in [
             "http://0.0.0.0:9090",
+            "http://127.0.0.1:0",
             "http://user:pass@127.0.0.1:9090",
             "http://127.0.0.1:9090/?x=1",
             "https://127.0.0.1:9090",
